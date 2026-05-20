@@ -172,14 +172,22 @@ STA connection succeeded with provisioning AP retained
 cargo build --release
 ```
 
-交叉编译仍可使用 `cross`：
+默认设备版本为 aarch64 musl，可直接使用 `rust-lld` 编译，不需要 `cross`：
 
 ```bash
-cross build \
-  --target=armv7-unknown-linux-musleabihf \
-  --release \
-  --config 'target.armv7-unknown-linux-musleabihf.rustflags=["-C", "target-feature=+crt-static"]'
+rustup target add aarch64-unknown-linux-musl
+RUSTFLAGS="-C linker=rust-lld" \
+  cargo build --target=aarch64-unknown-linux-musl --release
 ```
+
+仓库也提供面向设备部署的封装脚本：
+
+```bash
+buildroot/build-release.sh
+buildroot/deploy-adb.sh
+```
+
+主机工具链安装见 [buildroot/TOOLCHAIN.md](buildroot/TOOLCHAIN.md)。
 
 ## 开发文档
 

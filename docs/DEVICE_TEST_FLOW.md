@@ -19,7 +19,8 @@
 adb
 curl
 python3
-cross
+cargo
+rustup
 ```
 
 设备侧需要：
@@ -44,18 +45,17 @@ udhcpc
 
 ## 1. 构建与部署
 
-目标：确认 ARMv7 release 产物能在设备上运行。
+目标：确认 aarch64 musl release 产物能在设备上运行。
 
 主机执行：
 
 ```bash
-env PATH=/home/hao/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:/bin \
-  /home/hao/.cargo/bin/cross build \
-  --target=armv7-unknown-linux-musleabihf \
-  --release
+rustup target add aarch64-unknown-linux-musl
+RUSTFLAGS="-C linker=rust-lld" \
+  cargo build --target=aarch64-unknown-linux-musl --release
 
 adb devices
-adb push ./target/armv7-unknown-linux-musleabihf/release/wlan0-bootstrap /root/
+adb push ./target/aarch64-unknown-linux-musl/release/wlan0-bootstrap /root/
 adb shell chmod +x /root/wlan0-bootstrap
 adb shell /root/wlan0-bootstrap --help
 ```
@@ -64,12 +64,12 @@ adb shell /root/wlan0-bootstrap --help
 
 - `adb devices` 中有且只有一个 `device`。
 - `/root/wlan0-bootstrap --help` 输出用法。
-- 二进制文件类型为 ARMv7 静态可执行文件。
+- 二进制文件类型为 aarch64 静态可执行文件。
 
 主机可确认：
 
 ```bash
-file target/armv7-unknown-linux-musleabihf/release/wlan0-bootstrap
+file target/aarch64-unknown-linux-musl/release/wlan0-bootstrap
 ```
 
 ## 2. 配置安装
@@ -452,15 +452,16 @@ cargo check
 cargo clippy -- -D warnings
 cargo test
 env PATH=/home/hao/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:/bin \
-  /home/hao/.cargo/bin/cross build \
-  --target=armv7-unknown-linux-musleabihf \
+  RUSTFLAGS="-C linker=rust-lld" \
+  cargo build \
+  --target=aarch64-unknown-linux-musl \
   --release
 ```
 
 设备侧至少执行：
 
 ```bash
-adb push ./target/armv7-unknown-linux-musleabihf/release/wlan0-bootstrap /root/
+adb push ./target/aarch64-unknown-linux-musl/release/wlan0-bootstrap /root/
 adb shell /root/wlan0-bootstrap --help
 adb shell cat /run/wlan0-bootstrap/status.json
 ```

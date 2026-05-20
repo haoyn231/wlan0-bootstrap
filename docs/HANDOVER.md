@@ -261,10 +261,29 @@ cargo check
 cargo clippy -- -D warnings
 ```
 
-交叉编译可使用 `cross`，示例：
+默认设备版本为 aarch64 musl，不依赖 `cross`。首次编译前安装 target：
 
 ```sh
-cross build --target=armv7-unknown-linux-musleabihf --release
+rustup target add aarch64-unknown-linux-musl
+```
+
+然后直接使用 `rust-lld` 编译：
+
+```sh
+RUSTFLAGS="-C linker=rust-lld" cargo build --target=aarch64-unknown-linux-musl --release
+```
+
+仓库封装了常用编译和 ADB 部署脚本：
+
+```sh
+buildroot/build-release.sh
+buildroot/deploy-adb.sh
+```
+
+主机工具链安装见：
+
+```text
+buildroot/TOOLCHAIN.md
 ```
 
 具体设备测试流程见：
@@ -287,6 +306,9 @@ buildroot/package/wlan0-bootstrap/
 - `Config.in`：Buildroot 菜单配置入口。
 - `config.toml`：安装到目标系统的默认运行配置。
 - `S40wlan0-bootstrap`：SysV init 启动脚本。
+- `../../build-release.sh`：从仓库根目录直接编译 aarch64 musl release 二进制。
+- `../../deploy-adb.sh`：通过 ADB 部署二进制和运行时配置到设备。
+- `../../TOOLCHAIN.md`：主机交叉编译工具链安装说明。
 
 安装后主要目标路径：
 
