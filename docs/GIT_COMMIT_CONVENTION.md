@@ -51,6 +51,32 @@ fix(web): 修复连接状态轮询失败提示
 chore(repo): 删除旧音频播报实现
 ```
 
+## Tag 规范
+
+本项目使用语义化版本 tag，格式固定为：
+
+```text
+v<major>.<minor>.<patch>
+```
+
+要求：
+
+- tag 名称必须以 `v` 开头，例如 `v0.1.0`。
+- `major`、`minor`、`patch` 必须是数字。
+- 不使用 `latest`、`release`、`origin` 等非版本 tag。
+- 每次正式交付只保留需要发布的版本 tag；清理历史 tag 后，需要同步删除远端同名 tag。
+- 重新打 tag 时，先确认当前 commit 是要发布的版本，再创建并推送 tag。
+
+常用命令：
+
+```sh
+git tag --list
+git tag -d <tag>
+git push origin --delete <tag>
+git tag v0.1.0
+git push origin v0.1.0
+```
+
 ## Agent 提交要求
 
 Agent 自动提交前必须：
