@@ -9,7 +9,7 @@
 它的核心边界很明确：
 
 - 只管理一个 Wi-Fi 接口，默认是 `wlan0`。
-- 采用单射频 TDM 流程：STA 扫描/连接和 Soft AP 配网不会并发运行。
+- 优先使用 `wlan0_ap + wlan0` 做 AP+STA 并发；虚拟 AP 不可用时回退到单接口 TDM。
 - 不是 NetworkManager、connman 或完整网络管理器的替代品。
 - 不负责音频、屏幕、LED 等用户提示硬件，只发布状态快照和事件，由外部程序消费。
 - Web UI 主要用于配网；联网后只保留只读状态 API 和页面，方便局域网发现和诊断。
@@ -20,6 +20,7 @@
 - `hostapd`：启动 Soft AP。
 - `dnsmasq`：给 Soft AP 客户端分配地址并处理 captive portal 风格访问。
 - `ip`：配置或清理接口 IPv4 地址。
+- `iw`：按需创建 `wlan0_ap` 虚拟 AP 接口。
 - `udhcpc`：连接上游 Wi-Fi 后获取 DHCP 地址。
 
 ## 2. 它可以做什么
@@ -45,7 +46,24 @@
 - 网关地址：`192.168.4.1/24`
 - Web UI 地址：`http://192.168.4.1/`
 
-用户连接该 Soft AP 后，可以打开 Web UI，选择或输入目标 Wi-Fi，并提交密码。提交后程序会停止 Soft AP，切回 STA 模式连接目标 Wi-Fi。连接成功后会保存该 Wi-Fi，后续开机可自动连接。
+用户连接该 Soft AP 后，可以打开 Web UI，选择或输入目标 Wi-Fi，并提交密码。提交后程序优先保留 Soft AP 并用 STA 连接目标 Wi-Fi；如果 `wlan0_ap` 创建或并发连接失败，则回退到停止 AP 后切回 STA。连接成功后会保存该 Wi-Fi，后续开机可自动连接。
+
+现场判断 AP 保留路径是否生效，看日志即可：
+
+```text
+creating provisioning AP interface: phy_interface=wlan0 ap_interface=wlan0_ap
+hostapd started: interface=wlan0_ap
+dnsmasq started: interface=wlan0_ap
+connecting STA while retaining provisioning AP
+STA connection succeeded with provisioning AP retained
+```
+
+如果看到 `hostapd started: interface=wlan0` 或 `switching from provisioning AP to STA connection`，说明当前运行没有进入 AP+STA 保留路径。优先检查：
+
+- 运行的是否是最新 `/root/wlan0-bootstrap`。
+- `/etc/wlan0-bootstrap/config.toml` 是否存在；不存在时会使用二进制 fallback 配置。
+- 配置里是否有 `ap_name = "wlan0_ap"`、`concurrent_ap_sta_enabled = true` 和 `iw = "iw"`。
+- 设备上 `which iw` 是否可用。
 
 ### 2.3 失败回退
 
@@ -173,6 +191,7 @@ buildroot/package/wlan0-bootstrap/config.toml
 ```toml
 [interface]
 name = "wlan0"
+ap_name = "wlan0_ap"
 
 [paths]
 data_dir = "/data/wlan0-bootstrap"
@@ -193,6 +212,10 @@ connect_seconds = 30
 dhcp_seconds = 20
 provisioning_idle_seconds = 600
 
+[provisioning]
+concurrent_ap_sta_enabled = true
+retain_ap_after_connected_seconds = 90
+
 [ownership]
 force_takeover = false
 wpa_group = "netdev"
@@ -203,12 +226,22 @@ mdns_enabled = true
 hostname_prefix = "wlan-bootstrap"
 hostname = ""
 http_service_enabled = true
+
+[[services]]
+id = "camera"
+name = "相机服务"
+port = 1080
+path = "/"
+primary = true
 ```
 
 配置注意事项：
 
 - `[ap].password` 至少 8 位，否则配置校验会失败。
 - `[ap].bind_addr` 决定 Web UI 监听地址和端口。常规 Soft AP 使用 `192.168.4.1:80`；ADB API 调试可临时改为 `0.0.0.0:80`。
+- `[interface].ap_name` 是配网 AP 优先使用的虚拟接口，默认 `wlan0_ap`；STA 仍使用 `[interface].name`。
+- `[provisioning].retain_ap_after_connected_seconds` 控制 STA 成功后 AP 保留窗口，默认 90 秒。AP+STA 并发不可用时会回退到关闭 AP 后连接 STA。
+- `[[services]]` 声明产品业务服务入口。`primary = true` 的服务会在成功页优先显示，访问主链路是 `http://<STA IP>:<port><path>`，mDNS 只作为备用。
 - `ownership.force_takeover=false` 是默认安全策略。检测到已有 `wpa_supplicant`、`rkwifi_server`、NetworkManager 或 connman 管理 `wlan0` 时，程序会报 `interface_busy` 并退出。
 - 只有明确确认本程序可以接管 `wlan0` 时，才考虑设置 `force_takeover=true`。
 - `wpa_update_config=false` 时，`wpa_supplicant.conf` 只作为运行时控制入口，已知 Wi-Fi 数据仍由 `networks.toml` 管理。
@@ -298,6 +331,7 @@ which wpa_supplicant
 which hostapd
 which dnsmasq
 which ip
+which iw
 which udhcpc
 ip link show wlan0
 ps -ef | grep -E 'rkwifi|wpa_supplicant|NetworkManager|connmand'
@@ -518,6 +552,7 @@ nc -U /run/wlan0-bootstrap/events.sock
 - `hostapd`
 - `dnsmasq`
 - `ip`
+- `iw`
 - `udhcpc`
 
 #### reason 是 `interface_missing`
@@ -559,7 +594,7 @@ nc -U /run/wlan0-bootstrap/events.sock
 
 检查：
 
-- `status.json` 中 `discovery.mdns` 是否为 `Published`。
+- `status.json` 中 `discovery.mdns` 是否为 `published`。
 - `hostname` 是否符合预期。
 - 局域网是否允许 mDNS。
 - 访问端设备是否支持 `.local` 解析。
@@ -567,7 +602,7 @@ nc -U /run/wlan0-bootstrap/events.sock
 
 ## 6. 重要限制和维护注意事项
 
-- 当前不支持 AP+STA 并发。进入 Soft AP 后，`/api/scan` 返回的是之前的扫描缓存。
+- 进入 Soft AP 后，`/api/scan` 返回的是之前的扫描缓存；AP+STA 并发仅用于提交凭据后的连接和成功页保留窗口。
 - 当前不支持多 Wi-Fi 接口或多网络后端。
 - 当前不做全局网络管理，也不主动清理系统里所有网络进程。
 - 当前已知 Wi-Fi 密码以可传给 `wpa_supplicant` 的字符串形式保存，需要由产品侧控制文件权限和数据分区安全。
@@ -583,5 +618,6 @@ nc -U /run/wlan0-bootstrap/events.sock
 - `docs/DEVICE_TEST_FLOW.md`：真实 Buildroot 设备测试流程。
 - `docs/BROADCOM_BCMDHD_NOTES.md`：RK + Broadcom bcmdhd 模式切换问题说明。
 - `docs/MDNS_DISCOVERY_BLUEPRINT.md`：mDNS 发现设计说明。
+- `docs/MDNS_COMPATIBILITY_TEST_PLAN.md`：mDNS 跨系统兼容性测试方案。
 - `docs/REFACTOR_BLUEPRINT.md`：重构蓝图。
 - `docs/RUST_CODE_STYLE.md`：Rust 代码规范。

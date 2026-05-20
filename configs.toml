@@ -3,6 +3,7 @@
 
 [interface]
 name = "wlan0"
+ap_name = "wlan0_ap"
 
 [paths]
 data_dir = "/data/wlan0-bootstrap"
@@ -30,11 +31,16 @@ connect_seconds = 30
 dhcp_seconds = 20
 provisioning_idle_seconds = 600
 
+[provisioning]
+concurrent_ap_sta_enabled = true
+retain_ap_after_connected_seconds = 90
+
 [commands]
 wpa_supplicant = "wpa_supplicant"
 hostapd = "hostapd"
 dnsmasq = "dnsmasq"
 ip = "ip"
+iw = "iw"
 udhcpc = "udhcpc"
 
 [ownership]
@@ -53,3 +59,10 @@ hostname = ""
 http_service_enabled = true
 http_service_type = "_http._tcp.local."
 http_service_name = "wlan bootstrap"
+
+[[services]]
+id = "camera"
+name = "相机服务"
+port = 1080
+path = "/"
+primary = true

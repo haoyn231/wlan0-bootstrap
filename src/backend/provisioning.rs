@@ -1,5 +1,5 @@
 use super::{ConnectedInfo, WpaCtrlBackend};
-use crate::status::{ErrorReason, WifiState};
+use crate::status::{ErrorReason, ProvisioningApStatus, WifiState};
 use crate::structs::ConnectionRequest;
 use anyhow::{Result, anyhow};
 
@@ -30,11 +30,28 @@ impl WpaCtrlBackend {
             Some(self.config.ap.bind_addr.clone()),
         )
         .await?;
+        self.status
+            .set_provisioning_ap_status(ProvisioningApStatus {
+                retained: self.provisioning_ap_retained().await,
+                remaining_seconds: None,
+                interface: self.current_ap_interface().await,
+                concurrent: self.provisioning_ap_retained().await,
+            })
+            .await?;
         Ok(())
     }
 
     pub async fn stop_provisioning_ap(&self) -> Result<()> {
-        self.stop_ap().await
+        let result = self.stop_ap().await;
+        self.status
+            .set_provisioning_ap_status(ProvisioningApStatus {
+                retained: false,
+                remaining_seconds: None,
+                interface: None,
+                concurrent: false,
+            })
+            .await?;
+        result
     }
 
     async fn set_provisioning_state(
@@ -58,8 +75,6 @@ impl WpaCtrlBackend {
         &self,
         request: &ConnectionRequest,
     ) -> Result<ConnectedInfo> {
-        // 用户提交新 Wi-Fi 后必须停止 Soft AP，再切回 STA 连接目标网络。
-        // 如果连接失败，会重新启动 Soft AP，让用户能继续修改密码或选择网络。
         self.status
             .set_state(
                 WifiState::ProvisioningConnecting,
@@ -67,17 +82,60 @@ impl WpaCtrlBackend {
                 None,
             )
             .await?;
+
+        if self.provisioning_ap_retained().await {
+            tracing::info!(
+                "connecting STA while retaining provisioning AP: ap_interface={:?} target_ssid={}",
+                self.current_ap_interface().await,
+                request.ssid
+            );
+            match self.connect_station(request).await {
+                Ok(info) => {
+                    tracing::info!(
+                        "STA connection succeeded with provisioning AP retained: ssid={} ip={:?}",
+                        info.ssid,
+                        info.ip
+                    );
+                    return Ok(info);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "concurrent AP+STA connection failed; falling back to stop-AP flow: ssid={} error={}",
+                        request.ssid,
+                        err
+                    );
+                    let _ = self.stop_ap().await;
+                    self.status
+                        .set_provisioning_ap_status(ProvisioningApStatus {
+                            retained: false,
+                            remaining_seconds: None,
+                            interface: None,
+                            concurrent: false,
+                        })
+                        .await?;
+                }
+            }
+        }
+
+        // 单接口或并发失败时，回退到旧路径：先关闭 Soft AP，再连接 STA。
         tracing::info!(
             "switching from provisioning AP to STA connection: target_ssid={}",
             request.ssid
         );
         let _ = self.stop_ap().await;
+        self.status
+            .set_provisioning_ap_status(ProvisioningApStatus {
+                retained: false,
+                remaining_seconds: None,
+                interface: None,
+                concurrent: false,
+            })
+            .await?;
         if let Err(err) = self.apply_bcmdhd_mode_switch_reset_quirk("ap_to_sta").await {
             // AP->STA 复位属于平台兼容性补丁，失败时继续交给 wpa_supplicant 尝试连接。
             // 这样不会因为一个补丁命令失败而直接丢掉 Web 配网流程的 AP 回退能力。
             tracing::warn!("failed to apply AP->STA platform quirk: {}", err);
         }
-
         match self.connect_station(request).await {
             Ok(info) => {
                 tracing::info!(

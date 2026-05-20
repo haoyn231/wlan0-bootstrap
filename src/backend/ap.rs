@@ -1,24 +1,51 @@
 use super::WpaCtrlBackend;
 use anyhow::{Context, Result, anyhow};
+use std::path::Path;
 use std::time::Duration;
 use tokio::fs;
 use tokio::process::{Child, Command};
 
 impl WpaCtrlBackend {
     pub(super) async fn start_ap(&self) -> Result<()> {
+        let preferred_iface = self.provisioning_ap_interface();
+        if self.config.provisioning.concurrent_ap_sta_enabled
+            && preferred_iface != self.config.interface.name
+        {
+            match self.start_ap_on_interface(&preferred_iface).await {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    tracing::warn!(
+                        "failed to start provisioning AP on {}; falling back to {}: {}",
+                        preferred_iface,
+                        self.config.interface.name,
+                        err
+                    );
+                    let _ = self.stop_ap().await;
+                }
+            }
+        }
+
+        self.start_ap_on_interface(&self.config.interface.name)
+            .await
+    }
+
+    async fn start_ap_on_interface(&self, iface: &str) -> Result<()> {
         // AP/DHCP 仍然调用系统 hostapd 和 dnsmasq。
         // 这里不做内置 AP 或 DHCP server，实现边界保持清晰。
-        tracing::info!("preparing AP services on {}", self.config.interface.name);
+        tracing::info!("preparing AP services on {}", iface);
         let _ = self.stop_ap().await;
-        self.flush_interface_ipv4().await?;
-        self.apply_bcmdhd_mode_switch_reset_quirk("to_ap").await?;
+        self.ensure_ap_interface(iface).await?;
+        self.flush_interface_ipv4_for(iface).await?;
+        if iface == self.config.interface.name {
+            self.apply_bcmdhd_mode_switch_reset_quirk("to_ap").await?;
+        }
 
         let output = Command::new(&self.config.commands.ip)
             .arg("addr")
             .arg("add")
             .arg(&self.config.ap.gateway_cidr)
             .arg("dev")
-            .arg(&self.config.interface.name)
+            .arg(iface)
             .output()
             .await
             .context("failed to assign AP address")?;
@@ -32,14 +59,14 @@ impl WpaCtrlBackend {
         tracing::info!(
             "assigned AP address {} to {}",
             self.config.ap.gateway_cidr,
-            self.config.interface.name
+            iface
         );
 
         // 这里的 wpa_passphrase 是 hostapd 配置项，表示 Soft AP 的接入密码；
         // 它不是 wpa_passphrase 命令，也不参与 STA 已知网络密码的持久化。
         let hostapd_conf = format!(
             "interface={}\nssid={}\nwpa={}\nwpa_passphrase={}\nhw_mode={}\nchannel={}\nwpa_key_mgmt={}\nwpa_pairwise={}\nrsn_pairwise={}\n",
-            self.config.interface.name,
+            iface,
             self.config.ap_ssid(),
             self.config.ap.wpa,
             self.config.ap.password,
@@ -67,7 +94,7 @@ impl WpaCtrlBackend {
         self.ensure_child_running(&self.hostapd, "hostapd").await?;
         tracing::info!(
             "hostapd started: interface={} ssid={} channel={}",
-            self.config.interface.name,
+            iface,
             self.config.ap_ssid(),
             self.config.ap.channel
         );
@@ -83,13 +110,15 @@ impl WpaCtrlBackend {
             // 目标设备可能已经在 usb0 等调试网口上运行 DHCP 服务。
             // dnsmasq 必须限制在本程序管理的 Wi-Fi 接口和 AP 网关地址上，
             // 避免绑定 0.0.0.0:67 时和系统已有 DHCP 服务冲突。
-            .arg(format!("--interface={}", self.config.interface.name))
+            .arg(format!("--interface={}", iface))
             .arg("--bind-interfaces")
             .arg(format!("--listen-address={}", ap_ip))
             .arg(format!(
                 "--dhcp-range={}",
-                format_dnsmasq_dhcp_range(&self.config.interface.name, &self.config.ap.dhcp_range)
+                format_dnsmasq_dhcp_range(iface, &self.config.ap.dhcp_range)
             ))
+            .arg("--local=/setup/")
+            .arg(format!("--address=/headcam.setup/{}", ap_ip))
             .arg(format!("--address=/#/{}", ap_ip))
             .arg("--no-resolv")
             .arg("--no-hosts")
@@ -101,11 +130,74 @@ impl WpaCtrlBackend {
         self.ensure_child_running(&self.dnsmasq, "dnsmasq").await?;
         tracing::info!(
             "dnsmasq started: interface={} listen_address={} dhcp_range={}",
-            self.config.interface.name,
+            iface,
             ap_ip,
-            format_dnsmasq_dhcp_range(&self.config.interface.name, &self.config.ap.dhcp_range)
+            format_dnsmasq_dhcp_range(iface, &self.config.ap.dhcp_range)
         );
 
+        *self.current_ap_interface.lock().await = Some(iface.to_string());
+        Ok(())
+    }
+
+    pub(super) fn provisioning_ap_interface(&self) -> String {
+        if self.config.provisioning.concurrent_ap_sta_enabled {
+            self.config.interface.ap_name.clone()
+        } else {
+            self.config.interface.name.clone()
+        }
+    }
+
+    pub async fn provisioning_ap_retained(&self) -> bool {
+        let guard = self.current_ap_interface.lock().await;
+        guard.as_deref() == Some(self.config.interface.ap_name.as_str())
+            && self.config.provisioning.concurrent_ap_sta_enabled
+    }
+
+    pub async fn current_ap_interface(&self) -> Option<String> {
+        self.current_ap_interface.lock().await.clone()
+    }
+
+    async fn ensure_ap_interface(&self, iface: &str) -> Result<()> {
+        if interface_exists(iface).await {
+            return Ok(());
+        }
+
+        if iface == self.config.interface.name {
+            return Err(anyhow!("interface {} not found", iface));
+        }
+
+        tracing::info!(
+            "creating provisioning AP interface: phy_interface={} ap_interface={}",
+            self.config.interface.name,
+            iface
+        );
+        let output = Command::new(&self.config.commands.iw)
+            .arg("dev")
+            .arg(&self.config.interface.name)
+            .arg("interface")
+            .arg("add")
+            .arg(iface)
+            .arg("type")
+            .arg("__ap")
+            .output()
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to create AP interface {}; command {} unavailable",
+                    iface, self.config.commands.iw
+                )
+            })?;
+
+        if !output.status.success() {
+            return Err(anyhow!(
+                "failed to create AP interface {}: {}",
+                iface,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+
+        *self.created_ap_interface.lock().await = Some(iface.to_string());
+        self.set_interface_up_for(iface).await?;
         Ok(())
     }
 
@@ -148,12 +240,17 @@ impl WpaCtrlBackend {
     pub(super) async fn flush_interface_ipv4(&self) -> Result<()> {
         // 进入 Soft AP 前清理 STA 阶段遗留的 IPv4 地址。
         // 单射频 TDM 下同一接口不应同时保留上游 Wi-Fi 地址和 AP 网关地址。
+        self.flush_interface_ipv4_for(&self.config.interface.name)
+            .await
+    }
+
+    pub(super) async fn flush_interface_ipv4_for(&self, iface: &str) -> Result<()> {
         let output = Command::new(&self.config.commands.ip)
             .arg("-4")
             .arg("addr")
             .arg("flush")
             .arg("dev")
-            .arg(&self.config.interface.name)
+            .arg(iface)
             .output()
             .await
             .context("failed to flush interface IPv4 addresses")?;
@@ -169,10 +266,14 @@ impl WpaCtrlBackend {
     }
 
     pub(super) async fn set_interface_up(&self) -> Result<()> {
+        self.set_interface_up_for(&self.config.interface.name).await
+    }
+
+    async fn set_interface_up_for(&self, iface: &str) -> Result<()> {
         let output = Command::new(&self.config.commands.ip)
             .arg("link")
             .arg("set")
-            .arg(&self.config.interface.name)
+            .arg(iface)
             .arg("up")
             .output()
             .await
@@ -238,6 +339,12 @@ impl WpaCtrlBackend {
     }
 
     pub(super) async fn stop_ap(&self) -> Result<()> {
+        let iface = self
+            .current_ap_interface
+            .lock()
+            .await
+            .clone()
+            .unwrap_or_else(|| self.provisioning_ap_interface());
         if let Some(mut child) = self.dnsmasq.lock().await.take() {
             tracing::info!("stopping dnsmasq for provisioning AP");
             let _ = child.kill().await;
@@ -252,21 +359,23 @@ impl WpaCtrlBackend {
             .arg("del")
             .arg(&self.config.ap.gateway_cidr)
             .arg("dev")
-            .arg(&self.config.interface.name)
+            .arg(&iface)
             .output()
             .await
             .context("failed to remove AP address")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.contains("Cannot assign requested address") {
+            if !stderr.contains("Cannot assign requested address")
+                && !stderr.contains("Cannot find device")
+            {
                 return Err(anyhow!("failed to remove AP address: {}", stderr));
             }
         } else {
             tracing::info!(
                 "removed AP address {} from {}",
                 self.config.ap.gateway_cidr,
-                self.config.interface.name
+                iface
             );
         }
 
@@ -280,8 +389,46 @@ impl WpaCtrlBackend {
             ),
         }
 
+        self.delete_created_ap_interface(&iface).await?;
+        *self.current_ap_interface.lock().await = None;
         Ok(())
     }
+
+    async fn delete_created_ap_interface(&self, iface: &str) -> Result<()> {
+        let created = self.created_ap_interface.lock().await.clone();
+        if created.as_deref() != Some(iface) {
+            return Ok(());
+        }
+
+        tracing::info!("deleting provisioning AP interface {}", iface);
+        let output = Command::new(&self.config.commands.iw)
+            .arg("dev")
+            .arg(iface)
+            .arg("del")
+            .output()
+            .await
+            .with_context(|| format!("failed to delete AP interface {}", iface))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !stderr.contains("No such device") && !stderr.contains("No such file") {
+                return Err(anyhow!(
+                    "failed to delete AP interface {}: {}",
+                    iface,
+                    stderr
+                ));
+            }
+        }
+
+        *self.created_ap_interface.lock().await = None;
+        Ok(())
+    }
+}
+
+async fn interface_exists(iface: &str) -> bool {
+    fs::metadata(Path::new("/sys/class/net").join(iface))
+        .await
+        .is_ok()
 }
 
 fn format_dnsmasq_dhcp_range(iface: &str, range: &str) -> String {

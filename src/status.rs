@@ -1,3 +1,4 @@
+use crate::config::ServiceConfig;
 use crate::device_profile::DeviceProfile;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,8 @@ pub struct StatusSnapshot {
     pub address: Option<String>,
     pub hostname: Option<String>,
     pub services: Vec<PublishedService>,
+    pub access_urls: Vec<ServiceAccess>,
+    pub provisioning_ap: ProvisioningApStatus,
     pub discovery: DiscoveryStatus,
     pub last_error: Option<StatusError>,
     pub device: Option<DeviceProfile>,
@@ -64,6 +67,32 @@ pub struct PublishedService {
     pub kind: String,
     pub url: String,
     pub port: u16,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ServiceAccess {
+    pub id: String,
+    pub name: String,
+    pub primary: bool,
+    pub urls: ServiceAccessUrls,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ServiceAccessUrls {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mdns: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct ProvisioningApStatus {
+    pub retained: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    pub concurrent: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -140,6 +169,8 @@ impl StatusPublisher {
                 address: None,
                 hostname: None,
                 services: Vec::new(),
+                access_urls: Vec::new(),
+                provisioning_ap: ProvisioningApStatus::default(),
                 discovery: DiscoveryStatus {
                     mdns: MdnsState::Stopped,
                     last_error: None,
@@ -216,6 +247,25 @@ impl StatusPublisher {
         self.write_snapshot().await
     }
 
+    pub async fn set_access_urls(&self, access_urls: Vec<ServiceAccess>) -> Result<()> {
+        {
+            let mut snapshot = self.snapshot.write().await;
+            snapshot.access_urls = access_urls;
+        }
+        self.write_snapshot().await
+    }
+
+    pub async fn set_provisioning_ap_status(
+        &self,
+        provisioning_ap: ProvisioningApStatus,
+    ) -> Result<()> {
+        {
+            let mut snapshot = self.snapshot.write().await;
+            snapshot.provisioning_ap = provisioning_ap;
+        }
+        self.write_snapshot().await
+    }
+
     pub async fn set_state(
         &self,
         state: WifiState,
@@ -253,6 +303,9 @@ impl StatusPublisher {
             if clear_error {
                 snapshot.last_error = None;
             }
+            if !matches!(state, WifiState::Connected) {
+                snapshot.access_urls.clear();
+            }
         }
         self.write_snapshot().await?;
         let _ = self.events.send(StatusEvent::StateChanged {
@@ -276,6 +329,7 @@ impl StatusPublisher {
             snapshot.state = WifiState::Failed;
             snapshot.ssid = ssid.clone();
             snapshot.address = None;
+            snapshot.access_urls.clear();
             snapshot.last_error = Some(StatusError {
                 reason: reason.clone(),
                 message: message.clone(),
@@ -398,6 +452,46 @@ impl StatusPublisher {
     }
 }
 
+pub fn build_service_access_urls(
+    services: &[ServiceConfig],
+    address: Option<&str>,
+    hostname: Option<&str>,
+) -> Vec<ServiceAccess> {
+    services
+        .iter()
+        .map(|service| {
+            let path = normalize_service_path(&service.path);
+            ServiceAccess {
+                id: service.id.clone(),
+                name: service.name.clone(),
+                primary: service.primary,
+                urls: ServiceAccessUrls {
+                    ip: address
+                        .map(|address| format!("http://{}:{}{}", address, service.port, path)),
+                    mdns: hostname.map(|hostname| {
+                        format!(
+                            "http://{}:{}{}",
+                            hostname.trim_end_matches('.'),
+                            service.port,
+                            path
+                        )
+                    }),
+                },
+            }
+        })
+        .collect()
+}
+
+fn normalize_service_path(path: &str) -> String {
+    if path.is_empty() {
+        "/".to_string()
+    } else if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{}", path)
+    }
+}
+
 async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp_path = path.with_extension("tmp");
     fs::write(&temp_path, bytes)
@@ -407,4 +501,53 @@ async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .await
         .with_context(|| format!("failed to replace {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_urls_prefer_ip_and_keep_mdns_as_secondary() {
+        let services = vec![ServiceConfig {
+            id: "camera".to_string(),
+            name: "Camera".to_string(),
+            port: 1080,
+            path: "/live".to_string(),
+            primary: true,
+        }];
+
+        let access =
+            build_service_access_urls(&services, Some("192.168.110.133"), Some("headcam.local"));
+
+        assert_eq!(access.len(), 1);
+        assert_eq!(
+            access[0].urls.ip.as_deref(),
+            Some("http://192.168.110.133:1080/live")
+        );
+        assert_eq!(
+            access[0].urls.mdns.as_deref(),
+            Some("http://headcam.local:1080/live")
+        );
+        assert!(access[0].primary);
+    }
+
+    #[test]
+    fn access_urls_omit_ip_when_station_address_is_missing() {
+        let services = vec![ServiceConfig {
+            id: "api".to_string(),
+            name: "API".to_string(),
+            port: 8080,
+            path: "/".to_string(),
+            primary: false,
+        }];
+
+        let access = build_service_access_urls(&services, None, Some("headcam.local."));
+
+        assert_eq!(access[0].urls.ip, None);
+        assert_eq!(
+            access[0].urls.mdns.as_deref(),
+            Some("http://headcam.local:8080/")
+        );
+    }
 }
