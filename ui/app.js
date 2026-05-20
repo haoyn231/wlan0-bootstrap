@@ -23,6 +23,7 @@ document.addEventListener('DOMContentLoaded', () => {
       updateDiscoveryHint(status);
       if (status.state === 'Connected') {
         renderConnectedPanel(status);
+        startStatusPolling();
         return true;
       }
     } catch (err) {
@@ -148,7 +149,6 @@ document.addEventListener('DOMContentLoaded', () => {
       connectionStatus.innerHTML = connectedStatusHtml(status);
       connectionStatus.style.color = '#2dd4bf';
       renderConnectedPanel(status);
-      clearStatusTimer();
       setTimeout(closeModal, 2000);
       return;
     }
@@ -170,7 +170,7 @@ document.addEventListener('DOMContentLoaded', () => {
     discoveryHint.innerHTML = `
       <div class="hint-title">联网后访问地址</div>
       <div class="hint-link">http://${escapeHtml(status.hostname)}</div>
-      <div class="hint-note">提交 Wi‑Fi 后，手机切回同一个家庭 Wi‑Fi 再打开这个地址。</div>
+      <div class="hint-note">业务服务会优先显示 IP 地址；提交 Wi‑Fi 后请切回同一个家庭 Wi‑Fi 访问。</div>
     `;
   }
 
@@ -183,22 +183,27 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function renderConnectedPanel(status) {
+    const servicesHtml = serviceAccessHtml(status);
+    const apHtml = provisioningApHtml(status);
     wifiList.innerHTML = `
       <div class="connected-panel">
         <div class="connected-title">设备已联网</div>
         <div class="connected-detail">${connectedStatusHtml(status)}</div>
-        <div class="connected-note">手机需要切回同一个家庭 Wi‑Fi 后访问。</div>
+        ${servicesHtml}
+        ${apHtml}
+        <div class="connected-note">请切回同一个家庭 Wi‑Fi 后访问业务服务。mDNS 地址仅作为备用入口。</div>
       </div>
     `;
+    bindCopyButtons(wifiList);
   }
 
   function connectedStatusHtml(status) {
     const rows = [];
     if (status.address) {
-      rows.push(`<div>当前 IP：<a href="http://${escapeHtml(status.address)}">http://${escapeHtml(status.address)}</a></div>`);
+      rows.push(`<div>当前 IP：${escapeHtml(status.address)}</div>`);
     }
     if (status.hostname) {
-      rows.push(`<div>推荐地址：<a href="http://${escapeHtml(status.hostname)}">http://${escapeHtml(status.hostname)}</a></div>`);
+      rows.push(`<div>备用主机名：${escapeHtml(status.hostname)}</div>`);
     }
     if (!rows.length) {
       rows.push('<div>连接成功，正在准备访问地址...</div>');
@@ -207,6 +212,80 @@ document.addEventListener('DOMContentLoaded', () => {
       rows.push(`<div class="discovery-warning">mDNS 发布失败：${escapeHtml(status.discovery.last_error)}</div>`);
     }
     return rows.join('');
+  }
+
+  function serviceAccessHtml(status) {
+    const services = Array.isArray(status.access_urls) ? [...status.access_urls] : [];
+    services.sort((a, b) => Number(Boolean(b.primary)) - Number(Boolean(a.primary)));
+    if (!services.length) {
+      const diagnostic = status.address ? `http://${status.address}` : (status.hostname ? `http://${status.hostname}` : '');
+      return `
+        <div class="service-list">
+          <div class="service-card">
+            <div class="service-name">诊断入口</div>
+            <div class="service-url-row">
+              ${diagnostic ? `<a class="service-url" href="${escapeAttr(diagnostic)}">${escapeHtml(diagnostic)}</a><button class="copy-btn" data-copy="${escapeAttr(diagnostic)}">复制</button>` : '<span class="muted-text">正在准备访问地址...</span>'}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="service-list">
+        ${services.map(service => serviceCardHtml(service)).join('')}
+      </div>
+    `;
+  }
+
+  function serviceCardHtml(service) {
+    const ipUrl = service.urls && service.urls.ip;
+    const mdnsUrl = service.urls && service.urls.mdns;
+    return `
+      <div class="service-card ${service.primary ? 'primary-service' : ''}">
+        <div class="service-header">
+          <div class="service-name">${escapeHtml(service.name || service.id)}</div>
+          ${service.primary ? '<div class="service-badge">主入口</div>' : ''}
+        </div>
+        <div class="service-url-row main-url">
+          <span class="url-label">IP</span>
+          ${ipUrl ? `<a class="service-url" href="${escapeAttr(ipUrl)}">${escapeHtml(ipUrl)}</a><button class="copy-btn" data-copy="${escapeAttr(ipUrl)}">复制</button>` : '<span class="muted-text">等待 STA IP</span>'}
+        </div>
+        <div class="service-url-row">
+          <span class="url-label">mDNS</span>
+          ${mdnsUrl ? `<a class="service-url secondary" href="${escapeAttr(mdnsUrl)}">${escapeHtml(mdnsUrl)}</a><button class="copy-btn" data-copy="${escapeAttr(mdnsUrl)}">复制</button>` : '<span class="muted-text">未启用</span>'}
+        </div>
+        ${service.primary && ipUrl ? `<img class="service-qr" src="/api/qr?url=${encodeURIComponent(ipUrl)}" alt="主入口二维码">` : ''}
+      </div>
+    `;
+  }
+
+  function provisioningApHtml(status) {
+    const ap = status.provisioning_ap || {};
+    if (!ap.retained) return '';
+    const remaining = Number(ap.remaining_seconds || 0);
+    return `
+      <div class="ap-retain">
+        配网 AP 将短时保留${remaining ? `，约 ${remaining} 秒后关闭` : ''}。
+      </div>
+    `;
+  }
+
+  function bindCopyButtons(root) {
+    root.querySelectorAll('[data-copy]').forEach(btn => {
+      btn.addEventListener('click', async ev => {
+        ev.preventDefault();
+        const value = btn.getAttribute('data-copy') || '';
+        try {
+          await navigator.clipboard.writeText(value);
+          btn.textContent = '已复制';
+          setTimeout(() => { btn.textContent = '复制'; }, 1200);
+        } catch (err) {
+          btn.textContent = '复制失败';
+          setTimeout(() => { btn.textContent = '复制'; }, 1200);
+        }
+      });
+    });
   }
 
   function clearStatusTimer() {
@@ -242,6 +321,10 @@ document.addEventListener('DOMContentLoaded', () => {
       '"': '&quot;',
       "'": '&#39;'
     }[c]));
+  }
+
+  function escapeAttr(s) {
+    return escapeHtml(s);
   }
 
   refreshBtn.style.display = 'none';

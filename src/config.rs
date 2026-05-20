@@ -13,6 +13,8 @@ pub struct AppConfig {
     pub interface: InterfaceConfig,
     pub paths: PathsConfig,
     pub ap: ApConfig,
+    #[serde(default)]
+    pub provisioning: ProvisioningConfig,
     pub timeouts: TimeoutConfig,
     pub commands: CommandConfig,
     pub ownership: OwnershipConfig,
@@ -20,11 +22,15 @@ pub struct AppConfig {
     pub platform: PlatformConfig,
     #[serde(default)]
     pub discovery: DiscoveryConfig,
+    #[serde(default)]
+    pub services: Vec<ServiceConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct InterfaceConfig {
     pub name: String,
+    #[serde(default = "default_ap_interface_name")]
+    pub ap_name: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -65,6 +71,8 @@ pub struct CommandConfig {
     pub hostapd: String,
     pub dnsmasq: String,
     pub ip: String,
+    #[serde(default = "default_iw_command")]
+    pub iw: String,
     pub udhcpc: String,
 }
 
@@ -73,6 +81,12 @@ pub struct OwnershipConfig {
     pub force_takeover: bool,
     pub wpa_group: String,
     pub wpa_update_config: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProvisioningConfig {
+    pub concurrent_ap_sta_enabled: bool,
+    pub retain_ap_after_connected_seconds: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -89,6 +103,38 @@ pub struct DiscoveryConfig {
     pub http_service_enabled: bool,
     pub http_service_type: String,
     pub http_service_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ServiceConfig {
+    pub id: String,
+    pub name: String,
+    pub port: u16,
+    #[serde(default = "default_service_path")]
+    pub path: String,
+    #[serde(default)]
+    pub primary: bool,
+}
+
+fn default_ap_interface_name() -> String {
+    "wlan0_ap".to_string()
+}
+
+fn default_service_path() -> String {
+    "/".to_string()
+}
+
+fn default_iw_command() -> String {
+    "iw".to_string()
+}
+
+impl Default for ProvisioningConfig {
+    fn default() -> Self {
+        Self {
+            concurrent_ap_sta_enabled: true,
+            retain_ap_after_connected_seconds: 90,
+        }
+    }
 }
 
 impl Default for PlatformConfig {
@@ -207,6 +253,9 @@ impl AppConfig {
         if self.interface.name.trim().is_empty() {
             return Err(anyhow!("interface.name must not be empty"));
         }
+        if self.interface.ap_name.trim().is_empty() {
+            return Err(anyhow!("interface.ap_name must not be empty"));
+        }
         if self.ap.password.len() < 8 {
             return Err(anyhow!("ap.password must contain at least 8 characters"));
         }
@@ -235,6 +284,30 @@ impl AppConfig {
             return Err(anyhow!(
                 "discovery.http_service_type must be a fully qualified .local. service type"
             ));
+        }
+        let primary_services = self
+            .services
+            .iter()
+            .filter(|service| service.primary)
+            .count();
+        if primary_services > 1 {
+            return Err(anyhow!(
+                "only one [[services]] entry can set primary = true"
+            ));
+        }
+        for service in &self.services {
+            if service.id.trim().is_empty() {
+                return Err(anyhow!("services.id must not be empty"));
+            }
+            if service.name.trim().is_empty() {
+                return Err(anyhow!("services.name must not be empty"));
+            }
+            if service.port == 0 {
+                return Err(anyhow!("services.port must be greater than zero"));
+            }
+            if !service.path.starts_with('/') {
+                return Err(anyhow!("services.path must start with '/'"));
+            }
         }
         self.bind_addr()?;
         Ok(())
@@ -290,6 +363,7 @@ wpa_supplicant = "wpa_supplicant"
 hostapd = "hostapd"
 dnsmasq = "dnsmasq"
 ip = "ip"
+iw = "iw"
 udhcpc = "udhcpc"
 
 [ownership]
@@ -376,6 +450,7 @@ wpa_supplicant = "wpa_supplicant"
 hostapd = "hostapd"
 dnsmasq = "dnsmasq"
 ip = "ip"
+iw = "iw"
 udhcpc = "udhcpc"
 
 [ownership]
@@ -389,5 +464,84 @@ wpa_update_config = false
         assert!(config.discovery.mdns_enabled);
         assert_eq!(config.discovery.hostname_prefix, "wlan-bootstrap");
         assert_eq!(config.discovery.http_service_type, "_http._tcp.local.");
+    }
+
+    #[test]
+    fn old_configs_get_concurrent_ap_defaults() {
+        let config = valid_config();
+
+        assert_eq!(config.interface.ap_name, "wlan0_ap");
+        assert!(config.provisioning.concurrent_ap_sta_enabled);
+        assert_eq!(config.provisioning.retain_ap_after_connected_seconds, 90);
+        assert!(config.services.is_empty());
+    }
+
+    #[test]
+    fn services_parse_and_validate_primary_service() {
+        let config = AppConfig::load_from_str(
+            r#"
+[interface]
+name = "wlan0"
+ap_name = "wlan0_ap"
+
+[paths]
+data_dir = "/data/wlan0-bootstrap"
+run_dir = "/run/wlan0-bootstrap"
+wpa_config = "/run/wlan0-bootstrap/wpa_supplicant.conf"
+wpa_ctrl = "/run/wpa_supplicant"
+hostapd_config = "/run/wlan0-bootstrap/hostapd.conf"
+
+[ap]
+ssid_prefix = "wlan0-bootstrap"
+password = "change-me"
+gateway_cidr = "192.168.4.1/24"
+bind_addr = "192.168.4.1:80"
+dhcp_range = "192.168.4.100,192.168.4.200,12h"
+hw_mode = "g"
+channel = 6
+wpa = 2
+wpa_key_mgmt = "WPA-PSK"
+wpa_pairwise = "CCMP"
+rsn_pairwise = "CCMP"
+
+[timeouts]
+scan_seconds = 10
+connect_seconds = 30
+dhcp_seconds = 20
+provisioning_idle_seconds = 600
+
+[commands]
+wpa_supplicant = "wpa_supplicant"
+hostapd = "hostapd"
+dnsmasq = "dnsmasq"
+ip = "ip"
+iw = "iw"
+udhcpc = "udhcpc"
+
+[ownership]
+force_takeover = false
+wpa_group = "netdev"
+wpa_update_config = false
+
+[[services]]
+id = "camera"
+name = "Camera"
+port = 1080
+path = "/"
+primary = true
+
+[[services]]
+id = "api"
+name = "API"
+port = 8080
+path = "/v1"
+"#,
+        )
+        .expect("config with services should parse");
+
+        assert_eq!(config.services.len(), 2);
+        assert_eq!(config.services[0].id, "camera");
+        assert!(config.services[0].primary);
+        assert_eq!(config.services[1].path, "/v1");
     }
 }

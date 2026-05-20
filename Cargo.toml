@@ -54,6 +54,9 @@ mime_guess = "2.0.5"
 # mDNS / DNS-SD 设备发现
 mdns-sd = "0.19.2"
 
+# 本地生成业务入口二维码
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
 # release 配置
 [profile.release]
 opt-level = "z"

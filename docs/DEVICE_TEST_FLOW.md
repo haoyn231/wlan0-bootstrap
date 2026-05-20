@@ -3,6 +3,8 @@
 本文档用于在真实 Buildroot 设备上验证 `wlan0-bootstrap` 的完整功能。测试目标不是只确认二进制能运行，而是覆盖核心产品行为：
 
 - Web UI / API 配网是否可用。
+- 成功页是否展示业务服务 IP 主入口。
+- 配网成功后 AP 保留倒计时是否符合配置。
 - 成功连接后是否持久化已知 Wi-Fi。
 - 重启后是否能优先连接已知 Wi-Fi。
 - 状态快照和 Unix socket 事件流是否能供外部程序消费。
@@ -27,6 +29,7 @@ wpa_supplicant
 hostapd
 dnsmasq
 ip
+iw
 udhcpc
 ```
 
@@ -35,6 +38,7 @@ udhcpc
 - 准备一个可连接外网或局域网的 2.4GHz Wi-Fi。
 - 记录 SSID 和密码。
 - 确认测试设备所在位置能扫描到该 SSID。
+- 如果产品配置了业务服务端口，例如 `1080`，确保该服务在设备上已启动或准备一个临时 HTTP 服务用于验证。
 
 注意：如果设备已有 `rkwifi_server`、系统 `wpa_supplicant`、NetworkManager、connman 或其他脚本管理 `wlan0`，默认配置下程序应报 `interface_busy` 并拒绝接管。完整接管测试前必须停止原有 owner，或在明确知道风险时使用 `ownership.force_takeover=true`。
 
@@ -93,6 +97,7 @@ which wpa_supplicant
 which hostapd
 which dnsmasq
 which ip
+which iw
 which udhcpc
 ```
 
@@ -141,8 +146,16 @@ cat /run/wlan0-bootstrap/status.json
 先停止已有 owner，再启动程序：
 
 ```sh
+killall wlan0-bootstrap hostapd dnsmasq wpa_supplicant 2>/dev/null
+iw dev wlan0_ap del 2>/dev/null
+rm -f /data/wlan0-bootstrap/networks.toml
 RUST_LOG=debug /root/wlan0-bootstrap
 ```
+
+注意：
+
+- `/etc/wlan0-bootstrap/config.toml` 存在时，Soft AP 密码以该文件为准，不再使用二进制 fallback 配置。
+- 如果 `/data/wlan0-bootstrap/networks.toml` 里已有目标 Wi-Fi，程序可能直接进入 `Connected`，不会启动配网 AP。
 
 手机或电脑连接 Soft AP：
 
@@ -163,9 +176,22 @@ http://192.168.4.1/
 
 - 手机能连接 Soft AP 并获得 `192.168.4.x` 地址。
 - 页面能显示扫描列表。
-- 提交后程序停止 AP，连接目标 Wi-Fi。
+- 提交后设备连接目标 Wi-Fi；如果 `wlan0_ap + wlan0` 并发可用，Soft AP 会继续保留默认 90 秒。
 - 设备通过 `udhcpc` 获得目标网络 IP。
 - `/run/wlan0-bootstrap/status.json` 进入 `Connected`。
+- 成功页显示业务服务 IP 主入口，例如 `http://<STA IP>:1080/`，并提示手机切回同一个家庭 Wi-Fi。
+- `provisioning_ap.retained = true` 时，成功页显示倒计时；倒计时结束后 AP 关闭。
+
+手机切回家庭 Wi-Fi 后验证：
+
+```text
+http://<STA IP>:1080/
+```
+
+通过标准：
+
+- IP 入口可访问业务服务。
+- `.local` 地址可用时只作为增强记录；不作为通过条件。
 
 ### 4.2 ADB 自动 API 测试
 
@@ -273,6 +299,8 @@ cat /run/wlan0-bootstrap/status.json
 - `state` 与当前流程一致。
 - `ssid` 在 AP 阶段为 AP SSID，在连接阶段为目标 SSID。
 - `address` 在 AP 阶段为 Web 绑定地址，在连接成功后为设备 IP。
+- 连接成功后 `access_urls[].urls.ip` 指向 `http://<STA IP>:<业务端口><path>`。
+- `provisioning_ap.retained=true` 时，`remaining_seconds` 会递减。
 - 失败时 `last_error.reason` 为结构化枚举，例如 `interface_busy`、`dhcp_failed`、`ap_start_failed`。
 
 主机可通过 ADB 拉取验证：
@@ -332,6 +360,7 @@ nc -U /run/wlan0-bootstrap/events.sock
 - 连接失败后进入 `Failed`，`last_error.reason` 为 `wrong_password` 或 `network_not_found`。
 - Soft AP 重新启动。
 - Web UI 可继续访问。
+- 如果并发 AP+STA 首次尝试失败，允许日志中出现一次关闭 AP 后重试的 fallback；最终仍必须回到可重试的配网页。
 
 ### 8.2 目标 Wi-Fi 不存在
 
@@ -441,6 +470,9 @@ adb shell cat /run/wlan0-bootstrap/status.json
 - `interface_busy` 保护。
 - Web API 自动配网。
 - 手动手机连接 Soft AP。
+- 连接成功页显示业务服务 IP 入口。
+- 手机切回家庭 Wi-Fi 后访问业务端口。
+- AP 保留倒计时和超时关闭。
 - 已知网络持久化。
 - 重启后自动连接已知网络。
 - 状态快照。
@@ -448,4 +480,3 @@ adb shell cat /run/wlan0-bootstrap/status.json
 - 错误密码失败回退。
 - AP 启动失败不误报。
 - Buildroot init 脚本。
-

@@ -1,6 +1,6 @@
 use super::{ConnectedInfo, WpaCtrlBackend};
 use crate::networks::KnownNetwork;
-use crate::status::WifiState;
+use crate::status::{WifiState, build_service_access_urls};
 use crate::structs::ConnectionRequest;
 use anyhow::{Context, Result, anyhow};
 use std::time::Duration;
@@ -91,6 +91,14 @@ impl WpaCtrlBackend {
                 Some(request.ssid.clone()),
                 connected.ip.clone(),
             )
+            .await?;
+        let hostname = self.status.snapshot().await.hostname;
+        self.status
+            .set_access_urls(build_service_access_urls(
+                &self.config.services,
+                connected.ip.as_deref(),
+                hostname.as_deref(),
+            ))
             .await?;
         Ok(connected)
     }

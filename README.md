@@ -2,7 +2,7 @@
 
 `wlan0 bootstrap` 是一个面向 Buildroot AIoT 设备的轻量 Wi-Fi bootstrap 守护进程。
 
-它只管理一个 Wi-Fi 接口，默认是 `wlan0`。核心流程固定为单射频 TDM：
+它默认使用 `wlan0` 做 STA，并优先使用 `wlan0_ap` 做临时配网 AP。核心流程：
 
 1. 开机自启。
 2. 加载运行时配置。
@@ -12,11 +12,12 @@
 6. 如果扫描到已知网络，自动连接并运行 DHCP。
 7. 如果没有可用已知网络，或全部连接失败，进入 Soft AP 配网模式。
 8. 用户通过 Web UI 提交新的 Wi-Fi。
-9. 连接成功后保存到已知网络列表。
-10. 联网后发布 mDNS 主机名和 HTTP 服务，便于在局域网重新发现设备。
-11. 状态通过本地文件和 Unix socket 事件流发布给外部程序。
+9. 设备连接家庭 Wi-Fi；如果平台支持 `wlan0_ap + wlan0` 并发，配网 AP 会在连接成功后短时保留。
+10. 成功页展示业务服务的 `http://<STA IP>:<端口>/` 主入口，并把 `.local` 地址作为备用入口。
+11. 联网后发布 mDNS 主机名和 HTTP 服务，便于在局域网重新发现设备。
+12. 状态通过本地文件和 Unix socket 事件流发布给外部程序。
 
-本项目不是完整 NetworkManager 替代品，不支持 AP+STA 并发，不设计双网卡或多后端模式。
+本项目不是完整 NetworkManager 替代品，不代理业务流量，不依赖 App 或云端发现服务。mDNS 是辅助链路；用户访问业务服务的主链路是状态页给出的 IP 地址。
 
 ## 当前依赖
 
@@ -26,6 +27,7 @@
 - `hostapd`
 - `dnsmasq`
 - `ip`
+- `iw`（用于按需创建 `wlan0_ap` 虚拟 AP 接口）
 - `udhcpc`
 
 后续可以逐步替换部分实现，但当前重构阶段优先稳定外围结构。
@@ -74,11 +76,52 @@ STA 连接成功并获得 IPv4 地址后，程序会继续提供只读状态 API
 
 默认 hostname 形如 `wlan-bootstrap-a1b2c3.local`。后缀是首次启动时随机生成的 6 位 ID，并持久化到 `/data/wlan0-bootstrap/device-id`。
 
-mDNS 失败不会影响 Wi-Fi 主连接状态；错误会写入 `status.json` 的 `discovery` 字段，并通过 `events.sock` 发布。
+mDNS 失败不会影响 Wi-Fi 主连接状态；错误会写入 `status.json` 的 `discovery` 字段，并通过 `events.sock` 发布。业务服务访问地址仍以 `access_urls[].urls.ip` 为准。
+
+## 业务服务入口
+
+产品可在配置中声明固定业务服务：
+
+```toml
+[[services]]
+id = "camera"
+name = "相机服务"
+port = 1080
+path = "/"
+primary = true
+```
+
+连接成功后 `/api/status` 会返回 `access_urls`。每个服务包含 IP 主入口和 mDNS 备用入口，例如：
+
+```json
+{
+  "address": "192.168.110.133",
+  "hostname": "wlan-bootstrap-a1b2c3.local",
+  "access_urls": [
+    {
+      "id": "camera",
+      "name": "相机服务",
+      "primary": true,
+      "urls": {
+        "ip": "http://192.168.110.133:1080/",
+        "mdns": "http://wlan-bootstrap-a1b2c3.local:1080/"
+      }
+    }
+  ],
+  "provisioning_ap": {
+    "retained": true,
+    "remaining_seconds": 72,
+    "interface": "wlan0_ap",
+    "concurrent": true
+  }
+}
+```
+
+如果没有配置 `[[services]]`，Web UI 只显示诊断入口。
 
 ## Web 配网
 
-Web UI 只在 Soft AP 配网模式中启动。
+Web UI 在 Soft AP 配网模式中启动。AP 内 DNS 会劫持到配网页，`http://192.168.4.1/` 是固定 fallback，`http://headcam.setup/` 仅保证在 AP 内可用。
 
 主要 API：
 
@@ -87,6 +130,41 @@ Web UI 只在 Soft AP 配网模式中启动。
 - `POST /api/connect`
 
 `POST /api/connect` 只表示请求已接收，真实连接结果通过 `/api/status` 查询。
+
+## 现场手动测试
+
+手动在设备上运行时，程序优先读取：
+
+```text
+/etc/wlan0-bootstrap/config.toml
+```
+
+只有这个文件不存在时，才会使用二进制内置的 fallback 配置。Soft AP 密码以实际读取到的配置为准，可以在设备上确认：
+
+```sh
+grep -n '^ssid_prefix\|^password' /etc/wlan0-bootstrap/config.toml
+```
+
+如果要强制进入配网 AP 流程，需要先清掉已知网络，否则设备可能开机直接连接已保存的 Wi-Fi：
+
+```sh
+killall wlan0-bootstrap hostapd dnsmasq wpa_supplicant 2>/dev/null
+iw dev wlan0_ap del 2>/dev/null
+rm -f /data/wlan0-bootstrap/networks.toml
+RUST_LOG=debug /root/wlan0-bootstrap
+```
+
+正确的 AP+STA 并发日志应包含：
+
+```text
+creating provisioning AP interface: phy_interface=wlan0 ap_interface=wlan0_ap
+hostapd started: interface=wlan0_ap
+dnsmasq started: interface=wlan0_ap
+connecting STA while retaining provisioning AP
+STA connection succeeded with provisioning AP retained
+```
+
+如果日志显示 `hostapd started: interface=wlan0` 或 `switching from provisioning AP to STA connection`，说明没有走并发保留路径；需要检查运行的二进制是否为最新版本、`/etc/wlan0-bootstrap/config.toml` 是否存在，以及配置中是否启用了 `concurrent_ap_sta_enabled`。
 
 ## 构建
 
@@ -111,6 +189,7 @@ cross build \
 - [docs/RUST_CODE_STYLE.md](docs/RUST_CODE_STYLE.md)：Rust 代码规范。
 - [docs/DEVICE_TEST_FLOW.md](docs/DEVICE_TEST_FLOW.md)：真实 Buildroot 设备测试流程。
 - [docs/MDNS_DISCOVERY_BLUEPRINT.md](docs/MDNS_DISCOVERY_BLUEPRINT.md)：mDNS 设备发现功能蓝图。
+- [docs/MDNS_COMPATIBILITY_TEST_PLAN.md](docs/MDNS_COMPATIBILITY_TEST_PLAN.md)：mDNS 跨系统兼容性测试方案。
 - [docs/BROADCOM_BCMDHD_NOTES.md](docs/BROADCOM_BCMDHD_NOTES.md)：RK + Broadcom bcmdhd 模式切换问题说明。
 
 ## 验证

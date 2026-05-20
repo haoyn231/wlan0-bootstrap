@@ -1,18 +1,20 @@
 use crate::backend::WpaCtrlBackend;
 use crate::embed::EmbedFrontend;
 use crate::networks::{KnownNetworks, NetworkStore};
-use crate::status::StatusPublisher;
+use crate::status::{ProvisioningApStatus, StatusPublisher};
 use crate::structs::{ConnectAccepted, ConnectionRequest};
 use crate::traits::UiAssetProvider;
 use anyhow::Context;
 use axum::{
     Router,
     body::Body,
-    extract::State,
+    extract::{Query, State},
     http::{StatusCode, Uri, header},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
 };
+use qrcode::{QrCode, render::svg};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{
     Arc,
@@ -21,6 +23,7 @@ use std::sync::{
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::{Duration, sleep};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProvisioningExit {
@@ -84,6 +87,7 @@ pub async fn run_server(
         .route("/api/status", get(api_status))
         .route("/api/connect", post(api_connect))
         .route("/api/backend_kind", get(api_backend_kind))
+        .route("/api/qr", get(api_qr))
         .route("/generate_204", get(handle_captive_portal))
         .fallback(get(serve_static_asset))
         .with_state(app_state);
@@ -134,6 +138,7 @@ pub async fn run_connected_server(
     let app = Router::new()
         .route("/api/status", get(api_connected_status))
         .route("/api/backend_kind", get(api_backend_kind))
+        .route("/api/qr", get(api_qr))
         .fallback(get(serve_connected_static_asset))
         .with_state(state);
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
@@ -175,6 +180,38 @@ async fn api_backend_kind() -> impl IntoResponse {
         StatusCode::OK,
         Json(serde_json::json!({ "kind": "single_radio_tdm" })),
     )
+}
+
+async fn api_qr(Query(params): Query<HashMap<String, String>>) -> impl IntoResponse {
+    let Some(url) = params.get("url").filter(|value| !value.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "missing url").into_response();
+    };
+
+    let code = match QrCode::new(url.as_bytes()) {
+        Ok(code) => code,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("failed to encode QR: {}", err),
+            )
+                .into_response();
+        }
+    };
+    let image = code
+        .render::<svg::Color>()
+        .min_dimensions(192, 192)
+        .dark_color(svg::Color("#0f1720"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(image))
+        .unwrap_or_else(|_| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "QR response failed").into_response()
+        })
 }
 
 async fn api_connected_status(State(state): State<Arc<ConnectedState>>) -> impl IntoResponse {
@@ -227,9 +264,11 @@ async fn api_connect(
                 }
             }
 
-            if let Some(sender) = state_for_task.shutdown.lock().await.take() {
-                let _ = sender.send(());
-            }
+            state_for_task
+                .connect_in_progress
+                .store(false, Ordering::SeqCst);
+            retain_provisioning_ap_then_shutdown(state_for_task.clone()).await;
+            return;
         } else if let Err(err) = &result {
             tracing::warn!(
                 "provisioning connect task failed: ssid={} error={}",
@@ -254,10 +293,62 @@ async fn api_connect(
 }
 
 async fn handle_captive_portal() -> impl IntoResponse {
-    (StatusCode::NO_CONTENT, "")
+    redirect_to_root()
+}
+
+async fn retain_provisioning_ap_then_shutdown(state: Arc<AppState>) {
+    let retained = state.backend.provisioning_ap_retained().await;
+    let seconds = state
+        .backend
+        .config()
+        .provisioning
+        .retain_ap_after_connected_seconds;
+    let interface = state.backend.current_ap_interface().await;
+
+    if retained && seconds > 0 {
+        for remaining in (1..=seconds).rev() {
+            let _ = state
+                .status
+                .set_provisioning_ap_status(ProvisioningApStatus {
+                    retained: true,
+                    remaining_seconds: Some(remaining),
+                    interface: interface.clone(),
+                    concurrent: true,
+                })
+                .await;
+            sleep(Duration::from_secs(1)).await;
+        }
+        let _ = state.backend.stop_provisioning_ap().await;
+    } else {
+        let _ = state
+            .status
+            .set_provisioning_ap_status(ProvisioningApStatus {
+                retained: false,
+                remaining_seconds: None,
+                interface,
+                concurrent: false,
+            })
+            .await;
+    }
+
+    if let Some(sender) = state.shutdown.lock().await.take() {
+        let _ = sender.send(());
+    }
+}
+
+fn redirect_to_root() -> Response {
+    Response::builder()
+        .status(StatusCode::TEMPORARY_REDIRECT)
+        .header(header::LOCATION, "/")
+        .body(Body::empty())
+        .unwrap_or_else(|_| (StatusCode::TEMPORARY_REDIRECT, "").into_response())
 }
 
 async fn serve_static_asset(State(state): State<Arc<AppState>>, uri: Uri) -> impl IntoResponse {
+    if is_captive_portal_path(uri.path()) {
+        return redirect_to_root();
+    }
+
     let mut path = uri.path().trim_start_matches('/').to_string();
     if path.is_empty() {
         path = "index.html".to_string();
@@ -280,6 +371,20 @@ async fn serve_static_asset(State(state): State<Arc<AppState>>, uri: Uri) -> imp
             (StatusCode::NOT_FOUND, "Not Found").into_response()
         }
     }
+}
+
+fn is_captive_portal_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/generate_204"
+            | "/gen_204"
+            | "/hotspot-detect.html"
+            | "/library/test/success.html"
+            | "/connecttest.txt"
+            | "/ncsi.txt"
+            | "/redirect"
+            | "/success.txt"
+    )
 }
 
 async fn serve_connected_static_asset(
