@@ -89,10 +89,10 @@ impl MdnsPublisher {
     }
 
     pub async fn stop(&mut self) {
-        if let (Some(daemon), Some(fullname)) = (&self.daemon, self.registered_fullname.take())
-            && let Err(err) = daemon.unregister(&fullname)
-        {
-            tracing::warn!("failed to unregister mDNS service {}: {}", fullname, err);
+        if let (Some(daemon), Some(fullname)) = (&self.daemon, self.registered_fullname.take()) {
+            if let Err(err) = daemon.unregister(&fullname) {
+                tracing::warn!("failed to unregister mDNS service {}: {}", fullname, err);
+            }
         }
         self.published_hostname = None;
     }

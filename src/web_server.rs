@@ -6,11 +6,11 @@ use crate::structs::{ConnectAccepted, ConnectionRequest};
 use crate::traits::UiAssetProvider;
 use anyhow::Context;
 use axum::{
-    Router,
-    body::Body,
+    Json, Router, Server,
+    body::{Body, boxed},
     extract::{Query, State},
     http::{StatusCode, Uri, header},
-    response::{IntoResponse, Json, Response},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use qrcode::{QrCode, render::svg};
@@ -20,7 +20,6 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::net::TcpListener;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, sleep};
@@ -95,9 +94,9 @@ pub async fn run_server(
     let bind_addr = backend.config().bind_addr()?;
     tracing::info!("provisioning web server listening on {}", bind_addr);
 
-    let listener = TcpListener::bind(bind_addr).await?;
     let mut server = tokio::spawn(async move {
-        axum::serve(listener, app.into_make_service())
+        Server::bind(&bind_addr)
+            .serve(app.into_make_service())
             .with_graceful_shutdown(async move {
                 let _ = stop_rx.await;
             })
@@ -142,11 +141,11 @@ pub async fn run_connected_server(
         .fallback(get(serve_connected_static_asset))
         .with_state(state);
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-    let listener = TcpListener::bind(addr).await?;
     tracing::info!("connected web server listening on {}", addr);
 
     let task = tokio::spawn(async move {
-        axum::serve(listener, app.into_make_service())
+        Server::bind(&addr)
+            .serve(app.into_make_service())
             .with_graceful_shutdown(async move {
                 let _ = stop_rx.await;
             })
@@ -208,7 +207,7 @@ async fn api_qr(Query(params): Query<HashMap<String, String>>) -> impl IntoRespo
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from(image))
+        .body(boxed(Body::from(image)))
         .unwrap_or_else(|_| {
             (StatusCode::INTERNAL_SERVER_ERROR, "QR response failed").into_response()
         })
@@ -340,7 +339,7 @@ fn redirect_to_root() -> Response {
     Response::builder()
         .status(StatusCode::TEMPORARY_REDIRECT)
         .header(header::LOCATION, "/")
-        .body(Body::empty())
+        .body(boxed(Body::empty()))
         .unwrap_or_else(|_| (StatusCode::TEMPORARY_REDIRECT, "").into_response())
 }
 
@@ -358,7 +357,7 @@ async fn serve_static_asset(State(state): State<Arc<AppState>>, uri: Uri) -> imp
         Ok((data, mime)) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime)
-            .body(Body::from(data))
+            .body(boxed(Body::from(data)))
             .unwrap_or_else(|_| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -400,7 +399,7 @@ async fn serve_connected_static_asset(
         Ok((data, mime)) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime)
-            .body(Body::from(data))
+            .body(boxed(Body::from(data)))
             .unwrap_or_else(|_| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,

@@ -144,15 +144,14 @@ fn unescape_wpa_ssid(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'\\'
-            && index + 3 < bytes.len()
-            && bytes[index + 1] == b'x'
-            && let (Some(left), Some(right)) =
+        if bytes[index] == b'\\' && index + 3 < bytes.len() && bytes[index + 1] == b'x' {
+            if let (Some(left), Some(right)) =
                 (hex_val(bytes[index + 2]), hex_val(bytes[index + 3]))
-        {
-            out.push((left << 4) | right);
-            index += 4;
-            continue;
+            {
+                out.push((left << 4) | right);
+                index += 4;
+                continue;
+            }
         }
         out.push(bytes[index]);
         index += 1;

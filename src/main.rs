@@ -166,10 +166,10 @@ async fn handle_connected(
     backend.monitor_until_disconnected(&info.ssid).await;
     backend.stop_discovery().await;
 
-    if let Some(server) = connected_server
-        && let Err(err) = server.stop().await
-    {
-        tracing::warn!("failed to stop connected web server: {}", err);
+    if let Some(server) = connected_server {
+        if let Err(err) = server.stop().await {
+            tracing::warn!("failed to stop connected web server: {}", err);
+        }
     }
 }
 

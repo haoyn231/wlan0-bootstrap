@@ -1,5 +1,5 @@
-# Built-in fallback config for wlan0-bootstrap.
-# Product deployments should install /etc/wlan0-bootstrap/config.toml instead.
+# Default config for wlan0-bootstrap.
+# The Buildroot package installs this file as /etc/wlan0-bootstrap/config.toml.
 
 [interface]
 name = "wlan0"

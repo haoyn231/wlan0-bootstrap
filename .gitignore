@@ -1,4 +1,6 @@
 target/
+vendor/
+.cargo/
 .DS_Store
 .vscode/
 .idea/
