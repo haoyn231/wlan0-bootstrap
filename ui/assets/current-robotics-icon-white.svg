@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg id="_图层_1" xmlns="http://www.w3.org/2000/svg" version="1.1" viewBox="0 0 850 930">
+  <defs>
+    <style>
+      .st1, .st3 {
+        fill: none;
+        stroke: #fff;
+        stroke-miterlimit: 10;
+        stroke-width: 23px;
+      }
+
+      .st2 {
+        fill: #fff;
+        stroke: #fff;
+        stroke-linecap: round;
+        stroke-miterlimit: 10;
+        stroke-width: 8px;
+      }
+
+      .st3 {
+        stroke-linecap: round;
+      }
+    </style>
+  </defs>
+  <circle class="st1" cx="424.65" cy="400" r="350"/>
+  <polygon class="st3" points="727.76 225 121.54 225 424.65 750 727.76 225"/>
+  <polygon class="st3" points="424.65 750 121.54 225 424.65 400 424.65 750"/>
+  <polyline class="st3" points="727.76 225 424.65 400 424.65 225"/>
+  <circle class="st2" cx="424.65" cy="225" r="40"/>
+  <circle class="st2" cx="273.1" cy="487.5" r="40"/>
+  <circle class="st2" cx="576.2" cy="487.5" r="40"/>
+  <circle class="st2" cx="424.65" cy="750" r="40"/>
+  <circle class="st2" cx="121.55" cy="225.02" r="40"/>
+  <circle class="st2" cx="727.76" cy="225" r="40"/>
+</svg>
