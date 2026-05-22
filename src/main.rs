@@ -7,6 +7,7 @@ mod networks;
 mod status;
 mod structs;
 mod traits;
+mod upload_token;
 mod web_server;
 
 use anyhow::{Context, Result};
@@ -32,6 +33,18 @@ async fn main() -> Result<()> {
     status.start_event_server().await?;
     initialize_discovery_status(&config, &status).await;
 
+    let upload_token = match upload_token::load_or_create(
+        std::path::Path::new("/data/wlan0-bootstrap/upload-token"),
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            // 上传 token 是配网成功页生成可点击 URL 的必需输入；
+            // 文件系统不可写说明 data 分区故障，需立即退出让 init 介入。
+            tracing::error!("failed to load upload token: {e}");
+            std::process::exit(1);
+        }
+    };
+
     let store = NetworkStore::new(config.networks_path());
     // 已知网络是本程序自己的持久化数据。
     // 当前阶段按用户要求保存可直接传给 wpa_supplicant 的密码字符串，
@@ -43,7 +56,7 @@ async fn main() -> Result<()> {
             .context("failed to load known networks")?,
     ));
 
-    let backend = Arc::new(WpaCtrlBackend::new(config.clone(), status.clone()));
+    let backend = Arc::new(WpaCtrlBackend::new(config.clone(), status.clone(), upload_token));
     if let Err(err) = backend.prepare().await {
         backend.shutdown().await;
         return Err(err);

@@ -66,3 +66,10 @@ name = "相机服务"
 port = 1080
 path = "/"
 primary = true
+
+[[services]]
+id = "ego-upload"
+name = "上传录制数据"
+port = 8000
+path = "/"
+query = "token={device_token}"

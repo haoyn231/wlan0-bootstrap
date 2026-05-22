@@ -114,6 +114,8 @@ pub struct ServiceConfig {
     pub path: String,
     #[serde(default)]
     pub primary: bool,
+    #[serde(default)]
+    pub query: Option<String>,
 }
 
 fn default_ap_interface_name() -> String {
@@ -474,6 +476,63 @@ wpa_update_config = false
         assert!(config.provisioning.concurrent_ap_sta_enabled);
         assert_eq!(config.provisioning.retain_ap_after_connected_seconds, 90);
         assert!(config.services.is_empty());
+    }
+
+    #[test]
+    fn service_config_supports_optional_query() {
+        let toml_str = r#"
+[interface]
+name = "wlan0"
+ap_name = "wlan0_ap"
+
+[paths]
+data_dir = "/data/wlan0-bootstrap"
+run_dir = "/run/wlan0-bootstrap"
+wpa_config = "/run/wlan0-bootstrap/wpa_supplicant.conf"
+wpa_ctrl = "/run/wpa_supplicant"
+hostapd_config = "/run/wlan0-bootstrap/hostapd.conf"
+
+[ap]
+ssid_prefix = "wlan0-bootstrap"
+password = "change-me"
+gateway_cidr = "192.168.4.1/24"
+bind_addr = "192.168.4.1:80"
+dhcp_range = "192.168.4.100,192.168.4.200,12h"
+hw_mode = "g"
+channel = 6
+wpa = 2
+wpa_key_mgmt = "WPA-PSK"
+wpa_pairwise = "CCMP"
+rsn_pairwise = "CCMP"
+
+[timeouts]
+scan_seconds = 10
+connect_seconds = 30
+dhcp_seconds = 20
+provisioning_idle_seconds = 600
+
+[commands]
+wpa_supplicant = "wpa_supplicant"
+hostapd = "hostapd"
+dnsmasq = "dnsmasq"
+ip = "ip"
+iw = "iw"
+udhcpc = "udhcpc"
+
+[ownership]
+force_takeover = false
+wpa_group = "netdev"
+wpa_update_config = false
+
+[[services]]
+id = "ego"
+name = "上传"
+port = 8000
+path = "/"
+query = "token={device_token}"
+"#;
+        let cfg: AppConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.services[0].query.as_deref(), Some("token={device_token}"));
     }
 
     #[test]

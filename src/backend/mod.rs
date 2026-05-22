@@ -35,10 +35,12 @@ pub struct WpaCtrlBackend {
     pub(super) device_profile: RwLock<Option<DeviceProfile>>,
     pub(super) scan_cache: RwLock<Vec<Network>>,
     pub(super) mdns: tokio::sync::Mutex<MdnsPublisher>,
+    /// 用于拼接业务服务 URL 的 query 参数。
+    pub(super) upload_token: String,
 }
 
 impl WpaCtrlBackend {
-    pub fn new(config: Arc<AppConfig>, status: Arc<StatusPublisher>) -> Self {
+    pub fn new(config: Arc<AppConfig>, status: Arc<StatusPublisher>, upload_token: String) -> Self {
         let discovery = config.discovery.clone();
         Self {
             config,
@@ -52,6 +54,7 @@ impl WpaCtrlBackend {
             device_profile: RwLock::new(None),
             scan_cache: RwLock::new(Vec::new()),
             mdns: tokio::sync::Mutex::new(MdnsPublisher::new(discovery)),
+            upload_token,
         }
     }
 
