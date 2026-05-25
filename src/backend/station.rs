@@ -98,6 +98,7 @@ impl WpaCtrlBackend {
                 &self.config.services,
                 connected.ip.as_deref(),
                 hostname.as_deref(),
+                Some(self.upload_token.as_str()),
             ))
             .await?;
         Ok(connected)
