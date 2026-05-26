@@ -1,8 +1,8 @@
 # wlan0 bootstrap
 
-`wlan0 bootstrap` 是一个面向 Buildroot AIoT 设备的轻量 Wi-Fi bootstrap 守护进程。
+`wlan0 bootstrap` 是一个面向当前 Buildroot AIoT 设备的轻量 Wi-Fi bootstrap 守护进程。
 
-它默认使用 `wlan0` 做 STA，并优先使用 `wlan0_ap` 做临时配网 AP。核心流程：
+这个仓库是当前设备的特化实现。现场测试确认该设备支持 `wlan0_ap + wlan0` AP/STA 并发，因此程序默认使用 `wlan0` 做 STA，并优先使用 `wlan0_ap` 做临时配网 AP；如果虚拟 AP 创建或并发连接失败，再回退到单接口流程。核心流程：
 
 1. 开机自启。
 2. 加载运行时配置。
@@ -15,7 +15,8 @@
 9. 设备连接家庭 Wi-Fi；如果平台支持 `wlan0_ap + wlan0` 并发，配网 AP 会在连接成功后短时保留。
 10. 成功页展示业务服务的 `http://<STA IP>:<端口>/` 主入口，并把 `.local` 地址作为备用入口。
 11. 联网后发布 mDNS 主机名和 HTTP 服务，便于在局域网重新发现设备。
-12. 状态通过本地文件和 Unix socket 事件流发布给外部程序。
+12. 业务服务访问入口会持久化到 `/data/wlan0-bootstrap/access.json` 和 `/data/wlan0-bootstrap/access.txt`。
+13. 状态通过本地文件和 Unix socket 事件流发布给外部程序。
 
 本项目不是完整 NetworkManager 替代品，不代理业务流量，不依赖 App 或云端发现服务。mDNS 是辅助链路；用户访问业务服务的主链路是状态页给出的 IP 地址。
 
@@ -56,6 +57,21 @@ wlan0-bootstrap --config /path/to/config.toml
 /data/wlan0-bootstrap/networks.toml
 ```
 
+最近一次成功联网后的业务服务访问入口：
+
+```text
+/data/wlan0-bootstrap/access.json
+/data/wlan0-bootstrap/access.txt
+```
+
+`access.json` 供程序化消费，`access.txt` 供命令行查询。首次配网成功页只在配网流程中展示；后续设备开机自动连接已知 Wi-Fi 时，可以在设备 terminal 执行：
+
+```sh
+wlan0-bootstrap -i
+```
+
+该命令会打印最近一次成功连接后生成的业务服务 IP 主入口和 mDNS 备用入口。
+
 默认运行时状态：
 
 ```text
@@ -91,7 +107,7 @@ path = "/"
 primary = true
 ```
 
-连接成功后 `/api/status` 会返回 `access_urls`。每个服务包含 IP 主入口和 mDNS 备用入口，例如：
+连接成功后 `/api/status` 会返回 `access_urls`，同时程序会把同一份入口持久化到 `/data/wlan0-bootstrap/access.json` 和 `/data/wlan0-bootstrap/access.txt`。每个服务包含 IP 主入口和 mDNS 备用入口，例如：
 
 ```json
 {
@@ -117,7 +133,7 @@ primary = true
 }
 ```
 
-如果没有配置 `[[services]]`，Web UI 只显示诊断入口。
+如果没有配置 `[[services]]`，Web UI 和 `access.txt` 只显示诊断入口。
 
 ## Web 配网
 
@@ -130,6 +146,22 @@ Web UI 在 Soft AP 配网模式中启动。AP 内 DNS 会劫持到配网页，`h
 - `POST /api/connect`
 
 `POST /api/connect` 只表示请求已接收，真实连接结果通过 `/api/status` 查询。
+
+## 命令行
+
+除了默认启动守护进程外，二进制还支持：
+
+```sh
+wlan0-bootstrap -h        # 查看帮助
+wlan0-bootstrap -v        # 查看版本
+wlan0-bootstrap -i        # 打印最近一次成功联网后的服务访问入口
+```
+
+如果使用了非默认配置路径，查询访问入口时也可以指定：
+
+```sh
+wlan0-bootstrap --config /path/to/config.toml -i
+```
 
 ## 现场手动测试
 

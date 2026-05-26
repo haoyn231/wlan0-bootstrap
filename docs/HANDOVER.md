@@ -6,13 +6,15 @@
 
 `wlan0-bootstrap` 是一个面向 Buildroot AIoT 设备的轻量 Wi-Fi bootstrap 守护进程。它负责让只有一个 Wi-Fi 接口的设备在开机后尽快联网；如果自动联网失败，则切换到 Soft AP 配网模式，让用户通过网页提交目标 Wi-Fi。
 
+这个仓库是当前目标设备的特化实现。设计之初按单接口流程推进，但现场测试确认该设备支持 `wlan0_ap + wlan0` AP/STA 并发，因此当前维护基线是优先保留配网 AP，同时用 `wlan0` 连接目标 Wi-Fi；并发路径失败时再回退到单接口 TDM。
+
 它的核心边界很明确：
 
 - 只管理一个 Wi-Fi 接口，默认是 `wlan0`。
 - 优先使用 `wlan0_ap + wlan0` 做 AP+STA 并发；虚拟 AP 不可用时回退到单接口 TDM。
 - 不是 NetworkManager、connman 或完整网络管理器的替代品。
 - 不负责音频、屏幕、LED 等用户提示硬件，只发布状态快照和事件，由外部程序消费。
-- Web UI 主要用于配网；联网后只保留只读状态 API 和页面，方便局域网发现和诊断。
+- Web UI 主要用于首次配网；联网后只保留只读状态 API 和页面，业务服务访问方式还会持久化给终端脚本使用。
 
 当前实现依赖系统工具完成底层网络动作：
 
@@ -96,7 +98,24 @@ disabled = false
 
 注意：当前阶段 `psk` 字段保存的是用户提交的密码字符串，或者历史数据里的 64 位 raw PSK。项目没有内置密码加密，也没有调用额外 PSK 派生工具。生产部署时要确保 `/data/wlan0-bootstrap` 的权限符合产品安全要求。
 
-### 2.5 状态快照和事件流
+### 2.5 业务服务访问入口持久化
+
+首次配网成功后，Web UI 会展示业务服务访问入口。但后续开机如果设备直接连上已知 Wi-Fi，就不会再进入配网 Web UI。为了解决 terminal 场景下的入口查询问题，程序会在每次成功联网后写入：
+
+```text
+/data/wlan0-bootstrap/access.json
+/data/wlan0-bootstrap/access.txt
+```
+
+`access.json` 保留结构化数据，包含 SSID、STA IP、mDNS hostname 和 `access_urls`。`access.txt` 是面向人的文本输出，可以通过二进制自己的 `-i` 命令直接打印：
+
+```sh
+wlan0-bootstrap -i
+```
+
+如果业务服务配置里包含带 token 的 query，例如 `token={device_token}`，持久化入口中也会包含替换后的 URL。生产部署时要按产品安全要求限制 `/data/wlan0-bootstrap` 的读取权限。
+
+### 2.6 状态快照和事件流
 
 程序会把当前状态写入：
 
@@ -141,7 +160,7 @@ disabled = false
 - `storage_failed`
 - `internal_error`
 
-### 2.6 mDNS 局域网发现
+### 2.7 mDNS 局域网发现
 
 设备成功连接上游 Wi-Fi 并拿到 IPv4 地址后，程序会继续启动只读 HTTP 服务，并通过 mDNS 发布：
 
@@ -393,7 +412,7 @@ GET /api/scan
 ]
 ```
 
-说明：单射频设备进入 Soft AP 后不会同时做 STA 扫描，因此这里返回的是进入 AP 前的扫描缓存。
+说明：配网页不主动重新触发 STA 扫描，避免 AP 保留和连接流程中发生额外射频切换；这里返回的是进入 AP 前的扫描缓存。
 
 #### 获取状态
 
@@ -452,7 +471,7 @@ GET /api/backend_kind
 
 ```json
 {
-  "kind": "single_radio_tdm"
+  "kind": "ap_sta_concurrent_with_tdm_fallback"
 }
 ```
 
@@ -522,6 +541,8 @@ GET /api/backend_kind
 /etc/wlan0-bootstrap/config.toml
 /data/wlan0-bootstrap/networks.toml
 /data/wlan0-bootstrap/device-id
+/data/wlan0-bootstrap/access.json
+/data/wlan0-bootstrap/access.txt
 /run/wlan0-bootstrap/status.json
 /run/wlan0-bootstrap/events.sock
 /run/wlan0-bootstrap/wpa_supplicant.conf
@@ -541,6 +562,12 @@ cat /run/wlan0-bootstrap/status.json
 
 ```sh
 cat /data/wlan0-bootstrap/networks.toml
+```
+
+查看业务服务访问方式：
+
+```sh
+wlan0-bootstrap -i
 ```
 
 查看 Wi-Fi 接口：

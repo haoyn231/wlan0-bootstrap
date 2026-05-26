@@ -8,6 +8,7 @@
 - 成功连接后是否持久化已知 Wi-Fi。
 - 重启后是否能优先连接已知 Wi-Fi。
 - 状态快照和 Unix socket 事件流是否能供外部程序消费。
+- 首次配网后业务服务访问入口是否持久化，后续可通过 `wlan0-bootstrap -i` 在 terminal 中查询。
 - 失败路径是否能回到 Soft AP 配网。
 - Buildroot 配置和 init 脚本是否可部署。
 
@@ -300,6 +301,8 @@ cat /run/wlan0-bootstrap/status.json
 - `ssid` 在 AP 阶段为 AP SSID，在连接阶段为目标 SSID。
 - `address` 在 AP 阶段为 Web 绑定地址，在连接成功后为设备 IP。
 - 连接成功后 `access_urls[].urls.ip` 指向 `http://<STA IP>:<业务端口><path>`。
+- `/data/wlan0-bootstrap/access.json` 和 `/data/wlan0-bootstrap/access.txt` 会同步更新。
+- `wlan0-bootstrap -i` 能打印业务服务 IP 主入口和 mDNS 备用入口。
 - `provisioning_ap.retained=true` 时，`remaining_seconds` 会递减。
 - 失败时 `last_error.reason` 为结构化枚举，例如 `interface_busy`、`dhcp_failed`、`ap_start_failed`。
 
