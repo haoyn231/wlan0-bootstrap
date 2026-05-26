@@ -7,10 +7,11 @@ impl WpaCtrlBackend {
     pub async fn start_provisioning_ap(&self) -> Result<()> {
         // 当前设备已验证 wlan0_ap + wlan0 并发可用。
         // 启动配网 AP 时仍保留回退路径：虚拟 AP 不可用时改用 wlan0 承载 Soft AP。
+        let ap_ssid = self.provisioning_ap_ssid().await?;
         tracing::info!(
             "starting provisioning AP: interface={} ssid={} bind_addr={} gateway={}",
             self.config.interface.name,
-            self.config.ap_ssid(),
+            ap_ssid,
             self.config.ap.bind_addr,
             self.config.ap.gateway_cidr
         );
@@ -26,7 +27,7 @@ impl WpaCtrlBackend {
         }
         self.set_provisioning_state(
             WifiState::ProvisioningApRunning,
-            Some(self.config.ap_ssid()),
+            Some(ap_ssid),
             Some(self.config.ap.bind_addr.clone()),
         )
         .await?;

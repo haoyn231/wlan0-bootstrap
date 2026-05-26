@@ -127,8 +127,7 @@ pub async fn resolve_discovery_hostname(config: &AppConfig) -> Result<String> {
         return Ok(format_local_hostname(&config.discovery.hostname));
     }
 
-    let id_path = config.paths.data_dir.join(DEVICE_ID_FILE);
-    let suffix = load_or_create_device_id(&id_path).await?;
+    let suffix = load_or_create_device_id(config).await?;
     Ok(format!(
         "{}-{}.local",
         sanitize_label(&config.discovery.hostname_prefix),
@@ -136,7 +135,11 @@ pub async fn resolve_discovery_hostname(config: &AppConfig) -> Result<String> {
     ))
 }
 
-async fn load_or_create_device_id(path: &Path) -> Result<String> {
+pub async fn load_or_create_device_id(config: &AppConfig) -> Result<String> {
+    load_or_create_device_id_at(&config.paths.data_dir.join(DEVICE_ID_FILE)).await
+}
+
+async fn load_or_create_device_id_at(path: &Path) -> Result<String> {
     match fs::read_to_string(path).await {
         Ok(value) => {
             if let Some(sanitized) = sanitize_device_id(&value) {
@@ -246,6 +249,16 @@ fn normalize_service_name(value: &str) -> String {
     }
 }
 
+pub fn format_ap_ssid(prefix: &str, device_id: &str) -> String {
+    let prefix = prefix.trim().trim_matches('-');
+    let id = sanitize_device_id(device_id).unwrap_or_else(|| sanitize_label(device_id));
+    if prefix.is_empty() {
+        id
+    } else {
+        format!("{}-{}", prefix, id)
+    }
+}
+
 pub fn validate_discovery_address(address: &str) -> Result<()> {
     address
         .parse::<Ipv4Addr>()
@@ -302,5 +315,14 @@ mod tests {
     fn validates_ipv4_discovery_address() {
         assert!(validate_discovery_address("192.168.1.88").is_ok());
         assert!(validate_discovery_address("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn ap_ssid_reuses_device_id_suffix() {
+        assert_eq!(
+            format_ap_ssid("wlan0-bootstrap", "AB:CD:12"),
+            "wlan0-bootstrap-abcd12"
+        );
+        assert_eq!(format_ap_ssid(" setup--", "123456"), "setup-123456");
     }
 }

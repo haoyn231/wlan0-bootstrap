@@ -43,7 +43,7 @@
 
 如果没有扫描到已知 Wi-Fi，或者所有已知 Wi-Fi 都连接失败，程序会启动 Soft AP。默认配置下：
 
-- Soft AP SSID：`wlan0-bootstrap`
+- Soft AP SSID：`<ssid_prefix>-<device-id>`，例如 `wlan0-bootstrap-a1b2c3`
 - Soft AP 密码：以运行时配置为准
 - 网关地址：`192.168.4.1/24`
 - Web UI 地址：`http://192.168.4.1/`
@@ -179,6 +179,8 @@ wlan-bootstrap-a1b2c3.local
 /data/wlan0-bootstrap/device-id
 ```
 
+Soft AP 名称也复用同一份 device-id 后缀，因此 AP 热点名和后续 mDNS 主机名可以对应到同一台设备。
+
 mDNS 发布失败不会影响 Wi-Fi 主连接，但错误会记录到 `status.json` 的 `discovery` 字段，并通过事件流发布。
 
 ## 3. 如何使用
@@ -257,6 +259,7 @@ primary = true
 配置注意事项：
 
 - `[ap].password` 至少 8 位，否则配置校验会失败。
+- `[ap].ssid_prefix` 是 Soft AP 名称前缀。实际热点名会追加同一台设备的 6 位 device-id 后缀，例如 `wlan0-bootstrap-a1b2c3`。
 - `[ap].bind_addr` 决定 Web UI 监听地址和端口。常规 Soft AP 使用 `192.168.4.1:80`；ADB API 调试可临时改为 `0.0.0.0:80`。
 - `[interface].ap_name` 是配网 AP 优先使用的虚拟接口，默认 `wlan0_ap`；STA 仍使用 `[interface].name`。
 - `[provisioning].retain_ap_after_connected_seconds` 控制 STA 成功后 AP 保留窗口，默认 90 秒。AP+STA 并发不可用时会回退到关闭 AP 后连接 STA。

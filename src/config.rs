@@ -297,10 +297,6 @@ impl AppConfig {
         self.paths.run_dir.join("events.sock")
     }
 
-    pub fn ap_ssid(&self) -> String {
-        self.ap.ssid_prefix.clone()
-    }
-
     fn validate(&self) -> Result<()> {
         // 配置校验只检查会导致启动失败或死循环的硬约束。
         // 具体命令是否存在、接口是否存在由 preflight 在运行环境中检查。

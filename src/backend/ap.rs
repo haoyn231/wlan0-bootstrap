@@ -39,6 +39,7 @@ impl WpaCtrlBackend {
         if iface == self.config.interface.name {
             self.apply_bcmdhd_mode_switch_reset_quirk("to_ap").await?;
         }
+        let ap_ssid = self.provisioning_ap_ssid().await?;
 
         let output = Command::new(&self.config.commands.ip)
             .arg("addr")
@@ -67,7 +68,7 @@ impl WpaCtrlBackend {
         let hostapd_conf = format!(
             "interface={}\nssid={}\nwpa={}\nwpa_passphrase={}\nhw_mode={}\nchannel={}\nwpa_key_mgmt={}\nwpa_pairwise={}\nrsn_pairwise={}\n",
             iface,
-            self.config.ap_ssid(),
+            ap_ssid,
             self.config.ap.wpa,
             self.config.ap.password,
             self.config.ap.hw_mode,
@@ -95,7 +96,7 @@ impl WpaCtrlBackend {
         tracing::info!(
             "hostapd started: interface={} ssid={} channel={}",
             iface,
-            self.config.ap_ssid(),
+            ap_ssid,
             self.config.ap.channel
         );
 
@@ -145,6 +146,17 @@ impl WpaCtrlBackend {
         } else {
             self.config.interface.name.clone()
         }
+    }
+
+    pub(super) async fn provisioning_ap_ssid(&self) -> Result<String> {
+        // Soft AP 名称使用配置前缀加持久化 device-id 后缀。
+        // 这个后缀与 mDNS hostname 复用同一份 /data/wlan0-bootstrap/device-id，
+        // 方便现场把配网热点和后续 .local 主机名对应到同一台设备。
+        let device_id = crate::discovery::load_or_create_device_id(&self.config).await?;
+        Ok(crate::discovery::format_ap_ssid(
+            &self.config.ap.ssid_prefix,
+            &device_id,
+        ))
     }
 
     pub async fn provisioning_ap_retained(&self) -> bool {
