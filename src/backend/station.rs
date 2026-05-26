@@ -1,4 +1,5 @@
 use super::{ConnectedInfo, WpaCtrlBackend};
+use crate::access_info::{persist_access_info, PersistedAccessInfo};
 use crate::networks::KnownNetwork;
 use crate::status::{WifiState, build_service_access_urls};
 use crate::structs::ConnectionRequest;
@@ -93,14 +94,28 @@ impl WpaCtrlBackend {
             )
             .await?;
         let hostname = self.status.snapshot().await.hostname;
-        self.status
-            .set_access_urls(build_service_access_urls(
-                &self.config.services,
-                connected.ip.as_deref(),
-                hostname.as_deref(),
-                Some(self.upload_token.as_str()),
-            ))
-            .await?;
+        let access_urls = build_service_access_urls(
+            &self.config.services,
+            connected.ip.as_deref(),
+            hostname.as_deref(),
+            Some(self.upload_token.as_str()),
+        );
+        self.status.set_access_urls(access_urls.clone()).await?;
+        let access_info = PersistedAccessInfo::new(
+            request.ssid.clone(),
+            connected.ip.clone(),
+            hostname,
+            access_urls,
+        );
+        if let Err(err) = persist_access_info(
+            &self.config.access_info_path(),
+            &self.config.access_text_path(),
+            &access_info,
+        )
+        .await
+        {
+            tracing::warn!("failed to persist access information: {}", err);
+        }
         Ok(connected)
     }
 

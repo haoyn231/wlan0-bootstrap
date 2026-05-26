@@ -5,8 +5,8 @@ use anyhow::{Result, anyhow};
 
 impl WpaCtrlBackend {
     pub async fn start_provisioning_ap(&self) -> Result<()> {
-        // 单射频设备不能假设 AP+STA 并发可用。
-        // 进入配网时先切到 AP 流程，由 hostapd/dnsmasq 提供临时网络。
+        // 当前设备已验证 wlan0_ap + wlan0 并发可用。
+        // 启动配网 AP 时仍保留回退路径：虚拟 AP 不可用时改用 wlan0 承载 Soft AP。
         tracing::info!(
             "starting provisioning AP: interface={} ssid={} bind_addr={} gateway={}",
             self.config.interface.name,

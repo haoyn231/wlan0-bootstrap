@@ -164,12 +164,30 @@ impl Default for DiscoveryConfig {
 #[derive(Debug, Clone)]
 pub struct CliOptions {
     pub config_path: Option<PathBuf>,
+    pub command: CliCommand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliCommand {
+    Run,
+    Help,
+    Version,
+    AccessInfo,
 }
 
 impl CliOptions {
     pub fn parse() -> Result<Self> {
-        let mut args = env::args_os().skip(1);
+        Self::parse_from(env::args_os().skip(1))
+    }
+
+    pub fn parse_from<I, S>(args: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<std::ffi::OsString>,
+    {
         let mut config_path = None;
+        let mut command = CliCommand::Run;
+        let mut args = args.into_iter().map(Into::into);
 
         while let Some(arg) = args.next() {
             if arg == "--config" {
@@ -181,15 +199,41 @@ impl CliOptions {
             }
 
             if arg == "--help" || arg == "-h" {
-                println!("usage: wlan0-bootstrap [--config /path/to/config.toml]");
-                std::process::exit(0);
+                command = set_command(command, CliCommand::Help)?;
+                continue;
+            }
+
+            if arg == "--version" || arg == "-v" {
+                command = set_command(command, CliCommand::Version)?;
+                continue;
+            }
+
+            if arg == "--info" || arg == "-i" {
+                command = set_command(command, CliCommand::AccessInfo)?;
+                continue;
             }
 
             return Err(anyhow!("unknown argument: {:?}", arg));
         }
 
-        Ok(Self { config_path })
+        Ok(Self {
+            config_path,
+            command,
+        })
     }
+
+    pub fn print_help() {
+        println!(
+            "usage: wlan0-bootstrap [OPTIONS]\n\n  -h, --help                 Show this help\n  -v, --version              Show version\n  -i, --info                 Print persisted service access information\n      --config <PATH>        Use config file"
+        );
+    }
+}
+
+fn set_command(current: CliCommand, next: CliCommand) -> Result<CliCommand> {
+    if current != CliCommand::Run && current != next {
+        return Err(anyhow!("only one command flag can be used at a time"));
+    }
+    Ok(next)
 }
 
 impl AppConfig {
@@ -235,6 +279,14 @@ impl AppConfig {
     pub fn networks_path(&self) -> PathBuf {
         // 已知网络属于持久化数据，放在 data_dir 下，适配只读 rootfs 的 Buildroot 设备。
         self.paths.data_dir.join("networks.toml")
+    }
+
+    pub fn access_info_path(&self) -> PathBuf {
+        self.paths.data_dir.join("access.json")
+    }
+
+    pub fn access_text_path(&self) -> PathBuf {
+        self.paths.data_dir.join("access.txt")
     }
 
     pub fn status_path(&self) -> PathBuf {
@@ -405,6 +457,14 @@ http_service_name = "wlan bootstrap"
             PathBuf::from("/data/wlan0-bootstrap/networks.toml")
         );
         assert_eq!(
+            config.access_info_path(),
+            PathBuf::from("/data/wlan0-bootstrap/access.json")
+        );
+        assert_eq!(
+            config.access_text_path(),
+            PathBuf::from("/data/wlan0-bootstrap/access.txt")
+        );
+        assert_eq!(
             config.status_path(),
             PathBuf::from("/run/wlan0-bootstrap/status.json")
         );
@@ -533,6 +593,29 @@ query = "token={device_token}"
 "#;
         let cfg: AppConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(cfg.services[0].query.as_deref(), Some("token={device_token}"));
+    }
+
+    #[test]
+    fn cli_parses_info_command_with_config() {
+        let options = CliOptions::parse_from([
+            "--config",
+            "/tmp/wlan0-bootstrap.toml",
+            "-i",
+        ])
+        .expect("cli should parse");
+
+        assert_eq!(options.command, CliCommand::AccessInfo);
+        assert_eq!(
+            options.config_path.as_deref(),
+            Some(Path::new("/tmp/wlan0-bootstrap.toml"))
+        );
+    }
+
+    #[test]
+    fn cli_rejects_multiple_command_flags() {
+        let err = CliOptions::parse_from(["-v", "-i"]).expect_err("cli should reject commands");
+
+        assert!(err.to_string().contains("only one command flag"));
     }
 
     #[test]

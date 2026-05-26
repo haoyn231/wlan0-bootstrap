@@ -238,8 +238,8 @@ impl WpaCtrlBackend {
     }
 
     pub(super) async fn flush_interface_ipv4(&self) -> Result<()> {
-        // 进入 Soft AP 前清理 STA 阶段遗留的 IPv4 地址。
-        // 单射频 TDM 下同一接口不应同时保留上游 Wi-Fi 地址和 AP 网关地址。
+        // 回退到 wlan0 承载 Soft AP 前清理 STA 阶段遗留的 IPv4 地址。
+        // 如果使用 wlan0_ap 并发路径，只会清理 AP 虚拟接口自己的地址。
         self.flush_interface_ipv4_for(&self.config.interface.name)
             .await
     }

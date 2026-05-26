@@ -1,3 +1,4 @@
+mod access_info;
 mod backend;
 mod config;
 mod device_profile;
@@ -12,7 +13,7 @@ mod web_server;
 
 use anyhow::{Context, Result};
 use backend::{ConnectedInfo, WpaCtrlBackend};
-use config::{AppConfig, CliOptions};
+use config::{AppConfig, CliCommand, CliOptions};
 use networks::{KnownNetworks, NetworkStore};
 use status::{ErrorReason, StatusPublisher};
 use std::sync::Arc;
@@ -21,21 +22,34 @@ use web_server::ProvisioningExit;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    let options = CliOptions::parse()?;
+    match options.command {
+        CliCommand::Help => {
+            CliOptions::print_help();
+            return Ok(());
+        }
+        CliCommand::Version => {
+            println!("wlan0-bootstrap {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        CliCommand::AccessInfo => {
+            let config = AppConfig::load(&options)?;
+            print_access_info(&config)?;
+            return Ok(());
+        }
+        CliCommand::Run => {}
+    }
 
+    init_logging();
     tracing::info!("starting wlan0-bootstrap");
 
-    let options = CliOptions::parse()?;
     let config = Arc::new(AppConfig::load(&options)?);
     let status = StatusPublisher::new(config.status_path(), config.event_socket_path()).await?;
     status.start_event_server().await?;
     initialize_discovery_status(&config, &status).await;
 
-    let upload_token = match upload_token::load_or_create(
-        std::path::Path::new("/data/wlan0-bootstrap/upload-token"),
-    ) {
+    let upload_token_path = config.paths.data_dir.join("upload-token");
+    let upload_token = match upload_token::load_or_create(&upload_token_path) {
         Ok(t) => t,
         Err(e) => {
             // 上传 token 是配网成功页生成可点击 URL 的必需输入；
@@ -69,6 +83,18 @@ async fn main() -> Result<()> {
     result
 }
 
+fn init_logging() {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(env_filter).init();
+}
+
+fn print_access_info(config: &AppConfig) -> Result<()> {
+    let text = access_info::read_access_text(&config.access_text_path())?;
+    print!("{}", text);
+    Ok(())
+}
+
 async fn initialize_discovery_status(config: &Arc<AppConfig>, status: &Arc<StatusPublisher>) {
     if !config.discovery.mdns_enabled || !config.discovery.http_service_enabled {
         let _ = status.set_mdns_disabled().await;
@@ -93,8 +119,8 @@ async fn run_loop(
     store: NetworkStore,
 ) -> Result<()> {
     loop {
-        // 主循环固定为单射频 TDM：
-        // 先 STA 扫描，再连接已知网络；都失败后才进入 Soft AP 配网。
+        // 主循环先走 STA 扫描和已知网络自动连接。
+        // 只有没有可用已知网络时才进入 Soft AP 配网；配网阶段优先使用 wlan0_ap 保留 AP。
         let scanned = backend.scan().await.unwrap_or_else(|err| {
             tracing::warn!("scan failed: {}", err);
             Vec::new()

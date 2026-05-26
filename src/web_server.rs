@@ -161,7 +161,7 @@ pub async fn run_connected_server(
 
 async fn api_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     // 返回 backend 维护的扫描缓存。
-    // 单射频设备此时正在提供 Soft AP，不在这里重新触发 STA 扫描。
+    // 配网页不主动重新触发 STA 扫描，避免 AP 保留和连接流程中发生额外射频切换。
     let networks = state.backend.cached_networks().await;
     tracing::info!(
         "web api scan requested; returning {} cached networks",
@@ -177,7 +177,7 @@ async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 async fn api_backend_kind() -> impl IntoResponse {
     (
         StatusCode::OK,
-        Json(serde_json::json!({ "kind": "single_radio_tdm" })),
+        Json(serde_json::json!({ "kind": "ap_sta_concurrent_with_tdm_fallback" })),
     )
 }
 
