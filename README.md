@@ -2,7 +2,7 @@
 
 `wlan0 bootstrap` 是一个面向当前 Buildroot AIoT 设备的轻量 Wi-Fi bootstrap 守护进程。
 
-这个仓库是当前设备的特化实现。现场测试确认该设备支持 `wlan0_ap + wlan0` AP/STA 并发，因此程序默认使用 `wlan0` 做 STA，并优先使用 `wlan0_ap` 做临时配网 AP；如果虚拟 AP 创建或并发连接失败，再回退到单接口流程。Soft AP 名称由配置中的 `ssid_prefix` 加同一台设备的 6 位随机 ID 组成，例如 `wlan0-bootstrap-a1b2c3`；这个随机 ID 与 mDNS 主机名后缀共用 `/data/wlan0-bootstrap/device-id`。核心流程：
+这个仓库是当前设备的特化实现。现场测试确认该设备支持 `wlan0_ap + wlan0` AP/STA 并发，因此程序默认使用 `wlan0` 做 STA，并优先使用 `wlan0_ap` 做临时配网 AP；如果虚拟 AP 创建或并发连接失败，再回退到单接口流程。Soft AP 名称由配置中的 `ssid_prefix` 加 `[discovery].device_id` 组成，例如 `wlan0-bootstrap-001`；`device_id` 同时作为 mDNS 主机名后缀。核心流程：
 
 1. 开机自启。
 2. 加载运行时配置。
@@ -90,7 +90,7 @@ STA 连接成功并获得 IPv4 地址后，程序会继续提供只读状态 API
 - `<hostname>.local`
 - `_http._tcp.local.`
 
-默认 hostname 形如 `wlan-bootstrap-a1b2c3.local`。后缀是首次启动时随机生成的 6 位 ID，并持久化到 `/data/wlan0-bootstrap/device-id`。Soft AP SSID 也复用同一个后缀，便于现场识别同一台设备。
+默认配置里 `[discovery].device_id` 为空，此时 hostname 是固定的 `wlan-bootstrap.local`，Soft AP SSID 是固定的 `wlan0-bootstrap`。现场给设备写入编号并重启后，hostname 会变成 `wlan-bootstrap-<device_id>.local`，Soft AP SSID 也复用同一个后缀，例如 `wlan0-bootstrap-001`，便于识别同一台设备。
 
 mDNS 失败不会影响 Wi-Fi 主连接状态；错误会写入 `status.json` 的 `discovery` 字段，并通过 `events.sock` 发布。业务服务访问地址仍以 `access_urls[].urls.ip` 为准。
 
@@ -112,7 +112,7 @@ primary = true
 ```json
 {
   "address": "192.168.110.133",
-  "hostname": "wlan-bootstrap-a1b2c3.local",
+  "hostname": "wlan-bootstrap-001.local",
   "access_urls": [
     {
       "id": "camera",
@@ -120,7 +120,7 @@ primary = true
       "primary": true,
       "urls": {
         "ip": "http://192.168.110.133:1080/",
-        "mdns": "http://wlan-bootstrap-a1b2c3.local:1080/"
+        "mdns": "http://wlan-bootstrap-001.local:1080/"
       }
     }
   ],
@@ -171,11 +171,10 @@ wlan0-bootstrap --config /path/to/config.toml -i
 /etc/wlan0-bootstrap/config.toml
 ```
 
-只有这个文件不存在时，才会使用二进制内置的 fallback 配置。Soft AP 名称以实际读取到的 `ssid_prefix` 加 `/data/wlan0-bootstrap/device-id` 后缀为准，密码以实际读取到的配置为准，可以在设备上确认：
+只有这个文件不存在时，才会使用二进制内置的 fallback 配置。Soft AP 名称以实际读取到的 `ssid_prefix` 和 `[discovery].device_id` 为准，密码以实际读取到的配置为准，可以在设备上确认：
 
 ```sh
-grep -n '^ssid_prefix\|^password' /etc/wlan0-bootstrap/config.toml
-cat /data/wlan0-bootstrap/device-id
+grep -n '^ssid_prefix\|^password\|^device_id' /etc/wlan0-bootstrap/config.toml
 ```
 
 如果要强制进入配网 AP 流程，需要先清掉已知网络，否则设备可能开机直接连接已保存的 Wi-Fi：

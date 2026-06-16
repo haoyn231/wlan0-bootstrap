@@ -43,7 +43,7 @@
 
 如果没有扫描到已知 Wi-Fi，或者所有已知 Wi-Fi 都连接失败，程序会启动 Soft AP。默认配置下：
 
-- Soft AP SSID：`<ssid_prefix>-<device-id>`，例如 `wlan0-bootstrap-a1b2c3`
+- Soft AP SSID：`device_id` 为空时为 `<ssid_prefix>`；填写后为 `<ssid_prefix>-<device_id>`，例如 `wlan0-bootstrap-001`
 - Soft AP 密码：以运行时配置为准
 - 网关地址：`192.168.4.1/24`
 - Web UI 地址：`http://192.168.4.1/`
@@ -170,16 +170,10 @@ wlan0-bootstrap -i
 默认 hostname 形如：
 
 ```text
-wlan-bootstrap-a1b2c3.local
+wlan-bootstrap.local
 ```
 
-后缀来自首次启动生成的 6 位设备 ID，保存在：
-
-```text
-/data/wlan0-bootstrap/device-id
-```
-
-Soft AP 名称也复用同一份 device-id 后缀，因此 AP 热点名和后续 mDNS 主机名可以对应到同一台设备。
+默认配置中 `[discovery].device_id` 为空，因此不追加后缀。现场写入设备编号并重启后，主机名会变成 `wlan-bootstrap-<device_id>.local`，Soft AP 名称也复用同一个编号后缀，因此 AP 热点名和后续 mDNS 主机名可以对应到同一台设备。
 
 mDNS 发布失败不会影响 Wi-Fi 主连接，但错误会记录到 `status.json` 的 `discovery` 字段，并通过事件流发布。
 
@@ -246,6 +240,7 @@ wpa_update_config = false
 mdns_enabled = true
 hostname_prefix = "wlan-bootstrap"
 hostname = ""
+device_id = ""
 http_service_enabled = true
 
 [[services]]
@@ -259,7 +254,7 @@ primary = true
 配置注意事项：
 
 - `[ap].password` 至少 8 位，否则配置校验会失败。
-- `[ap].ssid_prefix` 是 Soft AP 名称前缀。实际热点名会追加同一台设备的 6 位 device-id 后缀，例如 `wlan0-bootstrap-a1b2c3`。
+- `[ap].ssid_prefix` 是 Soft AP 名称前缀。`[discovery].device_id` 为空时实际热点名就是该前缀；填写编号后会追加同一编号后缀，例如 `wlan0-bootstrap-001`。
 - `[ap].bind_addr` 决定 Web UI 监听地址和端口。常规 Soft AP 使用 `192.168.4.1:80`；ADB API 调试可临时改为 `0.0.0.0:80`。
 - `[interface].ap_name` 是配网 AP 优先使用的虚拟接口，默认 `wlan0_ap`；STA 仍使用 `[interface].name`。
 - `[provisioning].retain_ap_after_connected_seconds` 控制 STA 成功后 AP 保留窗口，默认 90 秒。AP+STA 并发不可用时会回退到关闭 AP 后连接 STA。
@@ -543,7 +538,6 @@ GET /api/backend_kind
 ```text
 /etc/wlan0-bootstrap/config.toml
 /data/wlan0-bootstrap/networks.toml
-/data/wlan0-bootstrap/device-id
 /data/wlan0-bootstrap/access.json
 /data/wlan0-bootstrap/access.txt
 /run/wlan0-bootstrap/status.json

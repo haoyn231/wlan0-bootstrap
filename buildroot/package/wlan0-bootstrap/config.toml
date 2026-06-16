@@ -53,6 +53,9 @@ ap_mode_reset_delay_ms = 600
 mdns_enabled = true
 hostname_prefix = "wlan-bootstrap"
 hostname = ""
+# Optional manual suffix shared by Soft AP SSID and mDNS hostname.
+# Empty means no suffix, for example wlan0-bootstrap and wlan-bootstrap.local.
+device_id = ""
 http_service_enabled = true
 http_service_type = "_http._tcp.local."
 http_service_name = "wlan bootstrap"

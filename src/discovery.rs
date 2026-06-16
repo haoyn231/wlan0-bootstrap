@@ -1,13 +1,7 @@
 use crate::config::{AppConfig, DiscoveryConfig};
 use anyhow::{Context, Result, anyhow};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
-use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::fs;
-
-const DEVICE_ID_FILE: &str = "device-id";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryInfo {
@@ -127,56 +121,10 @@ pub async fn resolve_discovery_hostname(config: &AppConfig) -> Result<String> {
         return Ok(format_local_hostname(&config.discovery.hostname));
     }
 
-    let suffix = load_or_create_device_id(config).await?;
-    Ok(format!(
-        "{}-{}.local",
-        sanitize_label(&config.discovery.hostname_prefix),
-        suffix
+    Ok(format_local_hostname_with_suffix(
+        &config.discovery.hostname_prefix,
+        &config.discovery.device_id,
     ))
-}
-
-pub async fn load_or_create_device_id(config: &AppConfig) -> Result<String> {
-    load_or_create_device_id_at(&config.paths.data_dir.join(DEVICE_ID_FILE)).await
-}
-
-async fn load_or_create_device_id_at(path: &Path) -> Result<String> {
-    match fs::read_to_string(path).await {
-        Ok(value) => {
-            if let Some(sanitized) = sanitize_device_id(&value) {
-                return Ok(sanitized);
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
-    }
-
-    let generated = generate_device_id();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    fs::write(path, generated.as_bytes())
-        .await
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(generated)
-}
-
-fn generate_device_id() -> String {
-    let mut random = [0_u8; 3];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut random))
-        .is_ok()
-    {
-        return format!("{:02x}{:02x}{:02x}", random[0], random[1], random[2]);
-    }
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let mixed = now ^ ((std::process::id() as u128) << 32);
-    format!("{:06x}", mixed & 0x00ff_ffff)
 }
 
 fn format_local_hostname(value: &str) -> String {
@@ -225,14 +173,34 @@ fn sanitize_label(value: &str) -> String {
     }
 }
 
-fn sanitize_device_id(value: &str) -> Option<String> {
+fn sanitize_device_id_suffix(value: &str) -> Option<String> {
     let id = value
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
         .flat_map(char::to_lowercase)
-        .take(6)
         .collect::<String>();
-    (id.len() == 6).then_some(id)
+    (!id.is_empty()).then_some(id)
+}
+
+fn format_local_hostname_with_suffix(prefix: &str, device_id: &str) -> String {
+    let suffix = sanitize_device_id_suffix(device_id);
+    let mut label = sanitize_label(prefix);
+
+    if let Some(suffix) = suffix {
+        let max_prefix_len = 63_usize.saturating_sub(suffix.len() + 1).max(1);
+        if label.len() > max_prefix_len {
+            label.truncate(max_prefix_len);
+            while label.ends_with('-') {
+                label.pop();
+            }
+            if label.is_empty() {
+                label = "wlan-bootstrap".to_string();
+            }
+        }
+        format!("{}-{}.local", label, suffix)
+    } else {
+        format!("{}.local", label)
+    }
 }
 
 fn normalize_service_name(value: &str) -> String {
@@ -251,11 +219,10 @@ fn normalize_service_name(value: &str) -> String {
 
 pub fn format_ap_ssid(prefix: &str, device_id: &str) -> String {
     let prefix = prefix.trim().trim_matches('-');
-    let id = sanitize_device_id(device_id).unwrap_or_else(|| sanitize_label(device_id));
-    if prefix.is_empty() {
-        id
-    } else {
-        format!("{}-{}", prefix, id)
+    match sanitize_device_id_suffix(device_id) {
+        Some(id) if prefix.is_empty() => id,
+        Some(id) => format!("{}-{}", prefix, id),
+        None => prefix.to_string(),
     }
 }
 
@@ -287,17 +254,13 @@ mod tests {
     }
 
     #[test]
-    fn device_id_is_exactly_six_lowercase_alnum_chars() {
+    fn device_id_suffix_keeps_lowercase_alnum_chars() {
         assert_eq!(
-            sanitize_device_id(" AB:CD:12:34 "),
-            Some("abcd12".to_string())
+            sanitize_device_id_suffix(" AB:CD:12:34 "),
+            Some("abcd1234".to_string())
         );
-        assert_eq!(sanitize_device_id("abc"), None);
-
-        let generated = generate_device_id();
-        assert_eq!(generated.len(), 6);
-        assert!(generated.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        assert!(generated.bytes().all(|byte| !byte.is_ascii_uppercase()));
+        assert_eq!(sanitize_device_id_suffix("abc"), Some("abc".to_string()));
+        assert_eq!(sanitize_device_id_suffix("!!!"), None);
     }
 
     #[test]
@@ -318,11 +281,24 @@ mod tests {
     }
 
     #[test]
-    fn ap_ssid_reuses_device_id_suffix() {
+    fn hostname_uses_configured_device_id_suffix() {
+        assert_eq!(
+            format_local_hostname_with_suffix("WLAN Bootstrap", "AB:CD:12"),
+            "wlan-bootstrap-abcd12.local"
+        );
+        assert_eq!(
+            format_local_hostname_with_suffix("WLAN Bootstrap", ""),
+            "wlan-bootstrap.local"
+        );
+    }
+
+    #[test]
+    fn ap_ssid_reuses_configured_device_id_suffix() {
         assert_eq!(
             format_ap_ssid("wlan0-bootstrap", "AB:CD:12"),
             "wlan0-bootstrap-abcd12"
         );
         assert_eq!(format_ap_ssid(" setup--", "123456"), "setup-123456");
+        assert_eq!(format_ap_ssid("wlan0-bootstrap", ""), "wlan0-bootstrap");
     }
 }

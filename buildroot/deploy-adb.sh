@@ -87,7 +87,7 @@ if [[ "${install_init}" == "1" ]]; then
 fi
 
 echo "Verifying deployed files..."
-adb shell "ls -lh '${remote_bin}' '${remote_config}'; grep -E 'ssid_prefix|password|ap_name|retain_ap_after_connected_seconds|iw =|\\[\\[services\\]\\]' '${remote_config}'"
+adb shell "ls -lh '${remote_bin}' '${remote_config}'; grep -E 'ssid_prefix|password|device_id|ap_name|retain_ap_after_connected_seconds|iw =|\\[\\[services\\]\\]' '${remote_config}'"
 
 if [[ "${start_after}" == "1" ]]; then
   echo "Starting ${remote_bin}..."

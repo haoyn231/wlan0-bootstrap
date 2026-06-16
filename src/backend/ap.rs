@@ -149,13 +149,11 @@ impl WpaCtrlBackend {
     }
 
     pub(super) async fn provisioning_ap_ssid(&self) -> Result<String> {
-        // Soft AP 名称使用配置前缀加持久化 device-id 后缀。
-        // 这个后缀与 mDNS hostname 复用同一份 /data/wlan0-bootstrap/device-id，
-        // 方便现场把配网热点和后续 .local 主机名对应到同一台设备。
-        let device_id = crate::discovery::load_or_create_device_id(&self.config).await?;
+        // Soft AP 名称和 mDNS hostname 复用配置里的 device_id 后缀。
+        // 量产首次启动时该字段可为空，现场写入编号并重启后再追加到名称上。
         Ok(crate::discovery::format_ap_ssid(
             &self.config.ap.ssid_prefix,
-            &device_id,
+            &self.config.discovery.device_id,
         ))
     }
 

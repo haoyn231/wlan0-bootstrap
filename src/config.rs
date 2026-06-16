@@ -100,6 +100,8 @@ pub struct DiscoveryConfig {
     pub mdns_enabled: bool,
     pub hostname_prefix: String,
     pub hostname: String,
+    #[serde(default)]
+    pub device_id: String,
     pub http_service_enabled: bool,
     pub http_service_type: String,
     pub http_service_name: String,
@@ -154,6 +156,7 @@ impl Default for DiscoveryConfig {
             mdns_enabled: true,
             hostname_prefix: "wlan-bootstrap".to_string(),
             hostname: String::new(),
+            device_id: String::new(),
             http_service_enabled: true,
             http_service_type: "_http._tcp.local.".to_string(),
             http_service_name: "wlan bootstrap".to_string(),
@@ -328,6 +331,17 @@ impl AppConfig {
         if self.discovery.mdns_enabled && self.discovery.hostname_prefix.trim().is_empty() {
             return Err(anyhow!("discovery.hostname_prefix must not be empty"));
         }
+        if !self.discovery.device_id.trim().is_empty()
+            && !self
+                .discovery
+                .device_id
+                .chars()
+                .any(|ch| ch.is_ascii_alphanumeric())
+        {
+            return Err(anyhow!(
+                "discovery.device_id must contain at least one ASCII letter or digit"
+            ));
+        }
         if self.discovery.http_service_enabled
             && !self.discovery.http_service_type.ends_with(".local.")
         {
@@ -425,6 +439,7 @@ wpa_update_config = false
 mdns_enabled = true
 hostname_prefix = "wlan-bootstrap"
 hostname = ""
+device_id = ""
 http_service_enabled = true
 http_service_type = "_http._tcp.local."
 http_service_name = "wlan bootstrap"
@@ -521,6 +536,7 @@ wpa_update_config = false
 
         assert!(config.discovery.mdns_enabled);
         assert_eq!(config.discovery.hostname_prefix, "wlan-bootstrap");
+        assert_eq!(config.discovery.device_id, "");
         assert_eq!(config.discovery.http_service_type, "_http._tcp.local.");
     }
 
