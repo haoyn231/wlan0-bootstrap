@@ -1,5 +1,5 @@
 use crate::config::{AppConfig, DiscoveryConfig};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use std::net::{IpAddr, Ipv4Addr};
 

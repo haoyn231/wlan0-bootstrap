@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::net::SocketAddr;
@@ -604,17 +604,16 @@ path = "/"
 query = "token={device_token}"
 "#;
         let cfg: AppConfig = toml::from_str(toml_str).unwrap();
-        assert_eq!(cfg.services[0].query.as_deref(), Some("token={device_token}"));
+        assert_eq!(
+            cfg.services[0].query.as_deref(),
+            Some("token={device_token}")
+        );
     }
 
     #[test]
     fn cli_parses_info_command_with_config() {
-        let options = CliOptions::parse_from([
-            "--config",
-            "/tmp/wlan0-bootstrap.toml",
-            "-i",
-        ])
-        .expect("cli should parse");
+        let options = CliOptions::parse_from(["--config", "/tmp/wlan0-bootstrap.toml", "-i"])
+            .expect("cli should parse");
 
         assert_eq!(options.command, CliCommand::AccessInfo);
         assert_eq!(

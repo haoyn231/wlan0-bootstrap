@@ -6,23 +6,23 @@ use crate::structs::{ConnectAccepted, ConnectionRequest};
 use crate::traits::UiAssetProvider;
 use anyhow::Context;
 use axum::{
-    Json, Router, Server,
-    body::{Body, boxed},
+    body::{boxed, Body},
     extract::{Query, State},
-    http::{StatusCode, Uri, header},
+    http::{header, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
+    Json, Router, Server,
 };
-use qrcode::{QrCode, render::svg};
+use qrcode::{render::svg, QrCode};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{
-    Arc,
     atomic::{AtomicBool, Ordering},
+    Arc,
 };
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
-use tokio::time::{Duration, sleep};
+use tokio::time::{sleep, Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProvisioningExit {

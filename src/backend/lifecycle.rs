@@ -1,6 +1,6 @@
 use super::WpaCtrlBackend;
 use crate::status::{ErrorReason, WifiState};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use std::env;
 use std::path::{Path, PathBuf};
 use tokio::fs;
@@ -45,6 +45,26 @@ impl WpaCtrlBackend {
         if hostname.is_some() {
             let _ = self.status.set_mdns_stopped(hostname).await;
         }
+    }
+
+    pub(super) async fn restart_station_daemon(&self) -> Result<()> {
+        tracing::info!(
+            "restarting wpa_supplicant for clean STA retry: interface={}",
+            self.config.interface.name
+        );
+        *self
+            .cmd_ctrl
+            .lock()
+            .map_err(|_| anyhow!("wpa controller lock poisoned"))? = None;
+
+        if let Some(mut child) = self.wpa_supplicant.lock().await.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+
+        let _ = self.flush_interface_ipv4().await;
+        self.remove_existing_wpa_socket().await;
+        self.ensure_station_daemon().await
     }
 
     async fn preflight(&self) -> Result<()> {

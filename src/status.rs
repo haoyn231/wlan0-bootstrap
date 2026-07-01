@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{broadcast, RwLock};
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 pub enum WifiState {
@@ -462,24 +462,29 @@ pub fn build_service_access_urls(
         .iter()
         .map(|service| {
             let path = normalize_service_path(&service.path);
-            let suffix = service.query.as_deref().map(|q| {
-                let resolved = match upload_token {
-                    Some(t) => q.replace("{device_token}", t),
-                    None => q.replace("{device_token}", ""),
-                };
-                if resolved.is_empty() {
-                    String::new()
-                } else {
-                    format!("?{}", resolved)
-                }
-            }).unwrap_or_default();
+            let suffix = service
+                .query
+                .as_deref()
+                .map(|q| {
+                    let resolved = match upload_token {
+                        Some(t) => q.replace("{device_token}", t),
+                        None => q.replace("{device_token}", ""),
+                    };
+                    if resolved.is_empty() {
+                        String::new()
+                    } else {
+                        format!("?{}", resolved)
+                    }
+                })
+                .unwrap_or_default();
             ServiceAccess {
                 id: service.id.clone(),
                 name: service.name.clone(),
                 primary: service.primary,
                 urls: ServiceAccessUrls {
-                    ip: address
-                        .map(|address| format!("http://{}:{}{}{}", address, service.port, path, suffix)),
+                    ip: address.map(|address| {
+                        format!("http://{}:{}{}{}", address, service.port, path, suffix)
+                    }),
                     mdns: hostname.map(|hostname| {
                         format!(
                             "http://{}:{}{}{}",
@@ -531,8 +536,12 @@ mod tests {
             query: None,
         }];
 
-        let access =
-            build_service_access_urls(&services, Some("192.168.110.133"), Some("headcam.local"), None);
+        let access = build_service_access_urls(
+            &services,
+            Some("192.168.110.133"),
+            Some("headcam.local"),
+            None,
+        );
 
         assert_eq!(access.len(), 1);
         assert_eq!(
@@ -577,6 +586,9 @@ mod tests {
             query: Some("token={device_token}".into()),
         }];
         let access = build_service_access_urls(&services, Some("10.0.0.1"), None, Some("ABCDEF"));
-        assert_eq!(access[0].urls.ip.as_deref(), Some("http://10.0.0.1:8000/?token=ABCDEF"));
+        assert_eq!(
+            access[0].urls.ip.as_deref(),
+            Some("http://10.0.0.1:8000/?token=ABCDEF")
+        );
     }
 }

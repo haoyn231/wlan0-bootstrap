@@ -1,9 +1,9 @@
 use super::{ConnectedInfo, WpaCtrlBackend};
 use crate::access_info::{persist_access_info, PersistedAccessInfo};
 use crate::networks::KnownNetwork;
-use crate::status::{WifiState, build_service_access_urls};
+use crate::status::{build_service_access_urls, WifiState};
 use crate::structs::ConnectionRequest;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use std::time::Duration;
 
 impl WpaCtrlBackend {

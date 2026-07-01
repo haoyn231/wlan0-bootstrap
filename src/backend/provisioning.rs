@@ -1,7 +1,7 @@
 use super::{ConnectedInfo, WpaCtrlBackend};
 use crate::status::{ErrorReason, ProvisioningApStatus, WifiState};
 use crate::structs::ConnectionRequest;
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 
 impl WpaCtrlBackend {
     pub async fn start_provisioning_ap(&self) -> Result<()> {
@@ -137,6 +137,7 @@ impl WpaCtrlBackend {
             // 这样不会因为一个补丁命令失败而直接丢掉 Web 配网流程的 AP 回退能力。
             tracing::warn!("failed to apply AP->STA platform quirk: {}", err);
         }
+        self.restart_station_daemon().await?;
         match self.connect_station(request).await {
             Ok(info) => {
                 tracing::info!(
@@ -170,7 +171,11 @@ impl WpaCtrlBackend {
 }
 
 fn classify_connection_error(message: &str) -> ErrorReason {
-    if message.contains("dhcp_failed") || message.contains("dhcp_timeout") {
+    if message.contains("dhcp_failed")
+        || message.contains("dhcp_timeout")
+        || message.contains("dhcp_no_address")
+        || message.contains("multiple_ipv4_addresses_after_dhcp")
+    {
         ErrorReason::DhcpFailed
     } else if message.contains("association_timeout") {
         ErrorReason::AssociationTimeout

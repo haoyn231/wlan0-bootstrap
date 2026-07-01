@@ -1,5 +1,5 @@
 use super::{ConnectedInfo, WpaCtrlBackend};
-use crate::discovery::{DiscoveryInfo, build_discovery_info, validate_discovery_address};
+use crate::discovery::{build_discovery_info, validate_discovery_address, DiscoveryInfo};
 use anyhow::Result;
 
 impl WpaCtrlBackend {

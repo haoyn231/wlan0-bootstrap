@@ -18,6 +18,7 @@ tokio = { version = "1", default-features = false, features = [
     "sync",            
     "time",
     "io-util",
+    "signal",
 ] }
 
 # Web 框架

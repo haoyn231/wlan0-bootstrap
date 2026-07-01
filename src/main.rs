@@ -70,16 +70,21 @@ async fn main() -> Result<()> {
             .context("failed to load known networks")?,
     ));
 
-    let backend = Arc::new(WpaCtrlBackend::new(config.clone(), status.clone(), upload_token));
+    let backend = Arc::new(WpaCtrlBackend::new(
+        config.clone(),
+        status.clone(),
+        upload_token,
+    ));
     if let Err(err) = backend.prepare().await {
         backend.shutdown().await;
         return Err(err);
     }
 
-    let result = run_loop(backend.clone(), status, known_networks, store).await;
-    if result.is_err() {
-        backend.shutdown().await;
-    }
+    let result = tokio::select! {
+        result = run_loop(backend.clone(), status, known_networks, store) => result,
+        signal = wait_for_shutdown_signal() => signal,
+    };
+    backend.shutdown().await;
     result
 }
 
@@ -171,6 +176,21 @@ async fn run_loop(
             }
         }
     }
+}
+
+async fn wait_for_shutdown_signal() -> Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut sigterm =
+        signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
+    let mut sigint = signal(SignalKind::interrupt()).context("failed to install SIGINT handler")?;
+
+    tokio::select! {
+        _ = sigterm.recv() => tracing::info!("received SIGTERM, shutting down"),
+        _ = sigint.recv() => tracing::info!("received SIGINT, shutting down"),
+    }
+
+    Ok(())
 }
 
 async fn handle_connected(

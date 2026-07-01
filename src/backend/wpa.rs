@@ -1,5 +1,5 @@
 use super::WpaCtrlBackend;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::fs;
@@ -69,7 +69,12 @@ impl WpaCtrlBackend {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        if let Some(owner) = find_interface_owner(&stdout, &self.config.interface.name) {
+        let dhcpcd_config = fs::read_to_string("/etc/dhcpcd.conf").await.ok();
+        if let Some(owner) = find_interface_owner(
+            &stdout,
+            &self.config.interface.name,
+            dhcpcd_config.as_deref(),
+        ) {
             let message = format!(
                 "interface {} appears to be managed by another process: {}; stop the existing owner or set ownership.force_takeover=true only for explicit takeover",
                 self.config.interface.name, owner
@@ -198,13 +203,28 @@ impl WpaCtrlBackend {
     }
 }
 
-fn find_interface_owner<'a>(process_list: &'a str, iface: &str) -> Option<&'a str> {
-    process_list.lines().find(|line| {
+fn find_interface_owner(
+    process_list: &str,
+    iface: &str,
+    dhcpcd_config: Option<&str>,
+) -> Option<String> {
+    if let Some(line) = process_list.lines().find(|line| {
         is_wpa_supplicant_for_iface(line, iface)
             || line.contains("rkwifi_server")
             || line.contains("NetworkManager")
             || line.contains("connmand")
-    })
+    }) {
+        return Some(line.to_string());
+    }
+
+    if dhcpcd_manages_interface(process_list, iface, dhcpcd_config) {
+        return Some(format!(
+            "dhcpcd is running without excluding {}; add `denyinterfaces {}` to /etc/dhcpcd.conf or stop dhcpcd before wlan0-bootstrap starts",
+            iface, iface
+        ));
+    }
+
+    None
 }
 
 fn is_wpa_supplicant_for_iface(line: &str, iface: &str) -> bool {
@@ -213,6 +233,54 @@ fn is_wpa_supplicant_for_iface(line: &str, iface: &str) -> bool {
             || line.contains(&format!("-i{}", iface))
             || line.contains(&format!("--interface {}", iface))
             || line.contains(&format!("--interface={}", iface)))
+}
+
+fn dhcpcd_manages_interface(process_list: &str, iface: &str, dhcpcd_config: Option<&str>) -> bool {
+    let has_dhcpcd = process_list.lines().any(|line| line.contains("dhcpcd"));
+    if !has_dhcpcd {
+        return false;
+    }
+
+    if process_list
+        .lines()
+        .any(|line| line.contains("dhcpcd:") && line.contains(iface))
+    {
+        return true;
+    }
+
+    !dhcpcd_config
+        .map(|config| dhcpcd_config_excludes_interface(config, iface))
+        .unwrap_or(false)
+}
+
+fn dhcpcd_config_excludes_interface(config: &str, iface: &str) -> bool {
+    let mut allowinterfaces_seen = false;
+    let mut iface_allowed = false;
+
+    for line in config.lines() {
+        let line = line.split_once('#').map_or(line, |(before, _)| before);
+        let tokens = line.split_whitespace().collect::<Vec<_>>();
+        let Some((directive, patterns)) = tokens.split_first() else {
+            continue;
+        };
+
+        match *directive {
+            "denyinterfaces" if patterns.iter().any(|pattern| iface_matches(pattern, iface)) => {
+                return true;
+            }
+            "allowinterfaces" => {
+                allowinterfaces_seen = true;
+                iface_allowed |= patterns.iter().any(|pattern| iface_matches(pattern, iface));
+            }
+            _ => {}
+        }
+    }
+
+    allowinterfaces_seen && !iface_allowed
+}
+
+fn iface_matches(pattern: &str, iface: &str) -> bool {
+    pattern == "*" || pattern == iface
 }
 
 #[cfg(test)]
@@ -226,7 +294,8 @@ root 480 1 0 ? 00:00:00 rkwifi_server start
 root 576 1 0 ? 00:00:00 wpa_supplicant -B -i wlan0 -c /data/wpa_supplicant.conf -d
 ";
 
-        let owner = find_interface_owner(processes, "wlan0").expect("owner should be detected");
+        let owner =
+            find_interface_owner(processes, "wlan0", Some("")).expect("owner should be detected");
 
         assert!(owner.contains("rkwifi_server") || owner.contains("wpa_supplicant"));
     }
@@ -235,6 +304,39 @@ root 576 1 0 ? 00:00:00 wpa_supplicant -B -i wlan0 -c /data/wpa_supplicant.conf 
     fn find_interface_owner_ignores_other_interfaces() {
         let processes = "root 576 1 0 ? 00:00:00 wpa_supplicant -B -i wlan1 -c /data/wpa.conf\n";
 
-        assert!(find_interface_owner(processes, "wlan0").is_none());
+        assert!(find_interface_owner(processes, "wlan0", Some("")).is_none());
+    }
+
+    #[test]
+    fn find_interface_owner_detects_unrestricted_dhcpcd() {
+        let processes = "dhcpcd 696 1 0 ? 00:00:00 dhcpcd: [manager] [ip4] [ip6]\n";
+
+        let owner = find_interface_owner(processes, "wlan0", Some("duid\npersistent\n"))
+            .expect("dhcpcd should be detected");
+
+        assert!(owner.contains("dhcpcd"));
+        assert!(owner.contains("denyinterfaces wlan0"));
+    }
+
+    #[test]
+    fn find_interface_owner_allows_dhcpcd_when_wlan0_is_denied() {
+        let processes = "dhcpcd 696 1 0 ? 00:00:00 dhcpcd: [manager] [ip4] [ip6]\n";
+
+        assert!(find_interface_owner(processes, "wlan0", Some("denyinterfaces wlan0\n")).is_none());
+    }
+
+    #[test]
+    fn find_interface_owner_detects_dhcpcd_runtime_wlan0_worker() {
+        let processes = "dhcpcd 1772 697 0 ? 00:00:00 dhcpcd: [BPF ARP] wlan0 192.168.110.154\n";
+
+        assert!(find_interface_owner(processes, "wlan0", Some("denyinterfaces wlan0\n")).is_some());
+    }
+
+    #[test]
+    fn dhcpcd_config_allowinterfaces_excludes_unlisted_wlan0() {
+        assert!(dhcpcd_config_excludes_interface(
+            "allowinterfaces usb0 eth0\n",
+            "wlan0"
+        ));
     }
 }

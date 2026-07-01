@@ -81,7 +81,7 @@ file target/aarch64-unknown-linux-musl/release/wlan0-bootstrap
 
 ```bash
 adb shell mkdir -p /etc/wlan0-bootstrap
-adb push ./buildroot/package/wlan0-bootstrap/config.toml /etc/wlan0-bootstrap/config.toml
+adb push ./configs.toml /etc/wlan0-bootstrap/config.toml
 adb shell sed -n '1,120p' /etc/wlan0-bootstrap/config.toml
 ```
 
@@ -426,16 +426,16 @@ cat /run/wlan0-bootstrap/status.json
 ```sh
 ls -l /usr/bin/wlan0-bootstrap
 ls -l /etc/wlan0-bootstrap/config.toml
-ls -l /etc/init.d/S40wlan0-bootstrap
+ls -l /etc/init.d/S45wlan0-bootstrap
 ```
 
 运行 init 脚本：
 
 ```sh
-/etc/init.d/S40wlan0-bootstrap start
+/etc/init.d/S45wlan0-bootstrap start
 cat /var/log/wlan0-bootstrap.log
 cat /run/wlan0-bootstrap/status.json
-/etc/init.d/S40wlan0-bootstrap stop
+/etc/init.d/S45wlan0-bootstrap stop
 ```
 
 通过标准：

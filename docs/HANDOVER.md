@@ -195,10 +195,10 @@ wlan0-bootstrap --config /path/to/config.toml
 
 如果默认配置不存在，程序会使用编译进二进制的 fallback 配置，也就是仓库根目录的 `configs.toml`。产品部署不要依赖 fallback，应安装 `/etc/wlan0-bootstrap/config.toml`。
 
-Buildroot 包内的默认配置位于：
+默认运行配置位于项目根目录；SDK package 会把它安装到目标系统：
 
 ```text
-buildroot/package/wlan0-bootstrap/config.toml
+app/wlan0-bootstrap/configs.toml
 ```
 
 关键配置项：
@@ -311,18 +311,17 @@ docs/DEVICE_TEST_FLOW.md
 
 ### 3.3 Buildroot 集成
 
-项目已经提供 Buildroot package：
+SDK 已经提供 Buildroot package，app 目录只保留业务源码和默认配置：
 
 ```text
-buildroot/package/wlan0-bootstrap/
+buildroot/package/rockchip/wlan0-bootstrap/
 ```
 
 主要文件：
 
 - `wlan0-bootstrap.mk`：构建和安装规则。
 - `Config.in`：Buildroot 菜单配置入口。
-- `config.toml`：安装到目标系统的默认运行配置。
-- `S40wlan0-bootstrap`：SysV init 启动脚本。
+- `S45wlan0-bootstrap`：SysV init 启动脚本。
 - `../../build-release.sh`：从仓库根目录直接编译 aarch64 musl release 二进制。
 - `../../deploy-adb.sh`：通过 ADB 部署二进制和运行时配置到设备。
 - `../../TOOLCHAIN.md`：主机交叉编译工具链安装说明。
@@ -332,15 +331,15 @@ buildroot/package/wlan0-bootstrap/
 ```text
 /usr/bin/wlan0-bootstrap
 /etc/wlan0-bootstrap/config.toml
-/etc/init.d/S40wlan0-bootstrap
+/etc/init.d/S45wlan0-bootstrap
 ```
 
 启动脚本会创建运行目录和数据目录，并以后台进程方式启动：
 
 ```sh
-/etc/init.d/S40wlan0-bootstrap start
-/etc/init.d/S40wlan0-bootstrap stop
-/etc/init.d/S40wlan0-bootstrap restart
+/etc/init.d/S45wlan0-bootstrap start
+/etc/init.d/S45wlan0-bootstrap stop
+/etc/init.d/S45wlan0-bootstrap restart
 ```
 
 默认日志文件：

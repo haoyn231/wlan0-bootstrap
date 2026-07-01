@@ -330,7 +330,7 @@ Web UI 只在配网模式中启动。
   - 依赖声明
   - install rule
 - BusyBox init 脚本：
-  - `/etc/init.d/S40wlan0-bootstrap`
+  - `/etc/init.d/S45wlan0-bootstrap`
 - 默认配置：
   - `/etc/wlan0-bootstrap/config.toml`
 - 默认数据目录：

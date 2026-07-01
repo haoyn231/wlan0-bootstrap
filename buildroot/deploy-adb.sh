@@ -9,10 +9,11 @@ Usage:
 Environment:
   TARGET=aarch64-unknown-linux-musl
   LOCAL_BIN=target/${TARGET}/release/wlan0-bootstrap
-  CONFIG=buildroot/package/wlan0-bootstrap/config.toml
+  CONFIG=configs.toml
   REMOTE_BIN=/root/wlan0-bootstrap
   REMOTE_CONFIG=/etc/wlan0-bootstrap/config.toml
-  INSTALL_INIT=0                          Also install /etc/init.d/S40wlan0-bootstrap.
+  INSTALL_INIT=0                          Also install SDK /etc/init.d/S45wlan0-bootstrap.
+  SDK_ROOT=                               SDK checkout root, auto-detected by default.
   STOP_EXISTING=1                         Stop old wlan0-bootstrap/hostapd/dnsmasq first.
   START_AFTER=0                           Start REMOTE_BIN after deploy.
 
@@ -31,9 +32,22 @@ fi
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
 
+find_sdk_root() {
+  local dir="${repo_root}"
+  while [[ "${dir}" != "/" ]]; do
+    if [[ -f "${dir}/buildroot/package/rockchip/wlan0-bootstrap/S45wlan0-bootstrap" ]]; then
+      printf '%s\n' "${dir}"
+      return 0
+    fi
+    dir="$(dirname "${dir}")"
+  done
+  return 1
+}
+
+sdk_root="${SDK_ROOT:-$(find_sdk_root || true)}"
 target="${TARGET:-aarch64-unknown-linux-musl}"
 local_bin="${LOCAL_BIN:-${repo_root}/target/${target}/release/wlan0-bootstrap}"
-config="${CONFIG:-${repo_root}/buildroot/package/wlan0-bootstrap/config.toml}"
+config="${CONFIG:-${repo_root}/configs.toml}"
 remote_bin="${REMOTE_BIN:-/root/wlan0-bootstrap}"
 remote_config="${REMOTE_CONFIG:-/etc/wlan0-bootstrap/config.toml}"
 install_init="${INSTALL_INIT:-0}"
@@ -78,12 +92,16 @@ adb shell "mkdir -p '$(dirname "${remote_config}")'"
 adb push "${config}" "${remote_config}"
 
 if [[ "${install_init}" == "1" ]]; then
-  init_script="${repo_root}/buildroot/package/wlan0-bootstrap/S40wlan0-bootstrap"
+  if [[ -z "${sdk_root}" ]]; then
+    echo "missing SDK root; set SDK_ROOT to install the Buildroot init script" >&2
+    exit 1
+  fi
+  init_script="${sdk_root}/buildroot/package/rockchip/wlan0-bootstrap/S45wlan0-bootstrap"
   require_file "${init_script}"
-  echo "Installing init script to /etc/init.d/S40wlan0-bootstrap..."
+  echo "Installing init script to /etc/init.d/S45wlan0-bootstrap..."
   adb shell "mkdir -p /etc/init.d"
-  adb push "${init_script}" /etc/init.d/S40wlan0-bootstrap
-  adb shell "chmod +x /etc/init.d/S40wlan0-bootstrap"
+  adb push "${init_script}" /etc/init.d/S45wlan0-bootstrap
+  adb shell "chmod +x /etc/init.d/S45wlan0-bootstrap"
 fi
 
 echo "Verifying deployed files..."

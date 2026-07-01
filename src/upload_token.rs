@@ -2,8 +2,7 @@ use std::fs;
 use std::path::Path;
 
 const TOKEN_LEN: usize = 32;
-const TOKEN_CHARS: &[u8] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const TOKEN_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 /// 从持久化文件加载 upload token，不存在或损坏时生成新 token 并写入。
 /// token 格式：32 字节 ASCII 字母数字，由 xorshift64 PRNG 生成。
@@ -57,8 +56,7 @@ mod tests {
 
     #[test]
     fn generates_and_persists_token() {
-        let dir = std::env::temp_dir()
-            .join(format!("upload-token-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("upload-token-test-{}", std::process::id()));
         let path = dir.join("upload-token");
         let _ = fs::remove_dir_all(&dir);
         let t1 = load_or_create(&path).unwrap();
@@ -71,8 +69,7 @@ mod tests {
 
     #[test]
     fn regenerates_on_corrupt_file() {
-        let dir = std::env::temp_dir()
-            .join(format!("upload-token-test2-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("upload-token-test2-{}", std::process::id()));
         let path = dir.join("upload-token");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
