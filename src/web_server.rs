@@ -82,7 +82,7 @@ pub async fn run_server(
     });
 
     let app = Router::new()
-        .route("/api/scan", get(api_scan))
+        .route("/api/scan", get(api_scan).post(api_refresh_scan))
         .route("/api/status", get(api_status))
         .route("/api/connect", post(api_connect))
         .route("/api/backend_kind", get(api_backend_kind))
@@ -168,6 +168,40 @@ async fn api_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         networks.len()
     );
     (StatusCode::OK, Json(networks))
+}
+
+async fn api_refresh_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if state.connect_in_progress.load(Ordering::SeqCst) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "status": "busy",
+                "message": "connection attempt already in progress"
+            })),
+        )
+            .into_response();
+    }
+
+    match state.backend.refresh_scan_cache_from_provisioning().await {
+        Ok(networks) => {
+            tracing::info!(
+                "web api refresh scan completed; returning {} networks",
+                networks.len()
+            );
+            (StatusCode::OK, Json(networks)).into_response()
+        }
+        Err(err) => {
+            tracing::warn!("web api refresh scan failed: {}", err);
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "message": err.to_string()
+                })),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {

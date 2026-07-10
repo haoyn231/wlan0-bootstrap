@@ -36,18 +36,26 @@ document.addEventListener('DOMContentLoaded', () => {
     wifiList.innerHTML = `<div class="scanner-status"><div class="spinner"></div><div class="scanner-text">${escapeHtml(text)}</div></div>`;
   }
 
-  async function fetchWifiNetworks() {
-    showScannerStatus('正在读取可用 Wi‑Fi...');
+  async function fetchWifiNetworks(options = {}) {
+    const refresh = Boolean(options.refresh);
+    showScannerStatus(refresh ? '正在重新扫描 Wi‑Fi...' : '正在读取可用 Wi‑Fi...');
     refreshBtn.disabled = true;
     try {
-      const res = await fetch('/api/scan');
-      if (!res.ok) throw new Error('扫描结果读取失败: ' + res.status);
+      const res = await fetch('/api/scan', { method: refresh ? 'POST' : 'GET' });
+      if (!res.ok) {
+        const error = await res.json().catch(() => ({ message: '扫描结果读取失败' }));
+        throw new Error(error.message || '扫描结果读取失败: ' + res.status);
+      }
       const nets = await res.json();
       renderList(nets);
     } catch (err) {
       console.warn('scan error', err);
-      showScannerStatus('读取失败，7秒后重试...');
-      setTimeout(fetchWifiNetworks, 7000);
+      if (refresh) {
+        showScannerStatus('重新扫描失败：' + scanErrorMessage(err.message));
+      } else {
+        showScannerStatus('读取失败，7秒后重试...');
+        setTimeout(fetchWifiNetworks, 7000);
+      }
     } finally {
       refreshBtn.disabled = false;
     }
@@ -106,6 +114,7 @@ document.addEventListener('DOMContentLoaded', () => {
   async function connect(ssid, password) {
     clearStatusTimer();
     connectBtn.disabled = true;
+    refreshBtn.disabled = true;
     connectionStatus.textContent = '正在发送连接请求...';
     connectionStatus.style.color = '';
     try {
@@ -126,6 +135,7 @@ document.addEventListener('DOMContentLoaded', () => {
       connectionStatus.textContent = '连接失败：' + err.message;
       connectionStatus.style.color = '#ff6b6b';
       connectBtn.disabled = false;
+      refreshBtn.disabled = false;
     }
   }
 
@@ -157,6 +167,7 @@ document.addEventListener('DOMContentLoaded', () => {
       connectionStatus.textContent = `连接失败：${status.last_error.message}`;
       connectionStatus.style.color = '#ff6b6b';
       connectBtn.disabled = false;
+      refreshBtn.disabled = false;
       clearStatusTimer();
       return;
     }
@@ -183,6 +194,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function renderConnectedPanel(status) {
+    refreshBtn.style.display = 'none';
     const servicesHtml = serviceAccessHtml(status);
     const apHtml = provisioningApHtml(status);
     wifiList.innerHTML = `
@@ -300,7 +312,7 @@ document.addEventListener('DOMContentLoaded', () => {
     connect(selectedSsid, passwordInput.value || '');
   });
   cancelBtn.addEventListener('click', closeModal);
-  refreshBtn.addEventListener('click', fetchWifiNetworks);
+  refreshBtn.addEventListener('click', () => fetchWifiNetworks({ refresh: true }));
   if (modalClose) modalClose.addEventListener('click', closeModal);
 
   function signalBarsHtml(signal) {
@@ -327,7 +339,13 @@ document.addEventListener('DOMContentLoaded', () => {
     return escapeHtml(s);
   }
 
-  refreshBtn.style.display = 'none';
+  function scanErrorMessage(message) {
+    if (message === 'scan_refresh_unavailable_without_ap_sta_concurrency') {
+      return '当前 AP 模式不支持在线扫描，请重启配网流程';
+    }
+    return message || '未知错误';
+  }
+
   fetchInitialStatus().then(connected => {
     if (!connected) fetchWifiNetworks();
   });

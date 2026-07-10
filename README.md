@@ -142,8 +142,11 @@ Web UI 在 Soft AP 配网模式中启动。AP 内 DNS 会劫持到配网页，`h
 主要 API：
 
 - `GET /api/scan`
+- `POST /api/scan`
 - `GET /api/status`
 - `POST /api/connect`
+
+`GET /api/scan` 返回当前扫描缓存。`POST /api/scan` 会在 `wlan0_ap + wlan0` 并发配网模式下触发一次新的 STA 扫描并刷新缓存；如果当前回退到单接口 AP 模式，会返回错误，避免扫描打断配网 AP。
 
 `POST /api/connect` 只表示请求已接收，真实连接结果通过 `/api/status` 查询。
 

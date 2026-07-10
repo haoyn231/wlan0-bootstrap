@@ -1,7 +1,7 @@
 use super::WpaCtrlBackend;
 use crate::status::{ErrorReason, WifiState};
 use crate::structs::Network;
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use std::time::Duration;
 
 impl WpaCtrlBackend {
@@ -49,6 +49,24 @@ impl WpaCtrlBackend {
 
     pub async fn cached_networks(&self) -> Vec<Network> {
         self.scan_cache.read().await.clone()
+    }
+
+    pub async fn refresh_scan_cache_from_provisioning(&self) -> Result<Vec<Network>> {
+        // 配网 Web 界面的手动刷新只在 AP+STA 并发路径中执行。
+        // 如果当前回退到 wlan0 单接口 AP，扫描会和 hostapd 抢同一个接口，应让用户看到明确失败。
+        if !self.provisioning_ap_retained().await {
+            return Err(anyhow!(
+                "scan_refresh_unavailable_without_ap_sta_concurrency"
+            ));
+        }
+
+        tracing::info!(
+            "refreshing Wi-Fi scan cache from provisioning UI: ap_interface={:?}",
+            self.current_ap_interface().await
+        );
+        let networks = self.scan_once().await?;
+        self.replace_scan_cache(networks.clone()).await;
+        Ok(networks)
     }
 
     async fn replace_scan_cache(&self, networks: Vec<Network>) {
