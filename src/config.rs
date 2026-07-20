@@ -397,7 +397,7 @@ mod tests {
 name = "wlan0"
 
 [paths]
-data_dir = "/data/wlan0-bootstrap"
+data_dir = "/persist/wlan0-bootstrap"
 run_dir = "/run/wlan0-bootstrap"
 wpa_config = "/run/wlan0-bootstrap/wpa_supplicant.conf"
 wpa_ctrl = "/run/wpa_supplicant"
@@ -465,15 +465,15 @@ http_service_name = "wlan bootstrap"
 
         assert_eq!(
             config.networks_path(),
-            PathBuf::from("/data/wlan0-bootstrap/networks.toml")
+            PathBuf::from("/persist/wlan0-bootstrap/networks.toml")
         );
         assert_eq!(
             config.access_info_path(),
-            PathBuf::from("/data/wlan0-bootstrap/access.json")
+            PathBuf::from("/persist/wlan0-bootstrap/access.json")
         );
         assert_eq!(
             config.access_text_path(),
-            PathBuf::from("/data/wlan0-bootstrap/access.txt")
+            PathBuf::from("/persist/wlan0-bootstrap/access.txt")
         );
         assert_eq!(
             config.status_path(),
@@ -493,7 +493,7 @@ http_service_name = "wlan bootstrap"
 name = "wlan0"
 
 [paths]
-data_dir = "/data/wlan0-bootstrap"
+data_dir = "/persist/wlan0-bootstrap"
 run_dir = "/run/wlan0-bootstrap"
 wpa_config = "/run/wlan0-bootstrap/wpa_supplicant.conf"
 wpa_ctrl = "/run/wpa_supplicant"
@@ -558,7 +558,7 @@ name = "wlan0"
 ap_name = "wlan0_ap"
 
 [paths]
-data_dir = "/data/wlan0-bootstrap"
+data_dir = "/persist/wlan0-bootstrap"
 run_dir = "/run/wlan0-bootstrap"
 wpa_config = "/run/wlan0-bootstrap/wpa_supplicant.conf"
 wpa_ctrl = "/run/wpa_supplicant"
@@ -638,7 +638,7 @@ name = "wlan0"
 ap_name = "wlan0_ap"
 
 [paths]
-data_dir = "/data/wlan0-bootstrap"
+data_dir = "/persist/wlan0-bootstrap"
 run_dir = "/run/wlan0-bootstrap"
 wpa_config = "/run/wlan0-bootstrap/wpa_supplicant.conf"
 wpa_ctrl = "/run/wpa_supplicant"

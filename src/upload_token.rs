@@ -6,7 +6,7 @@ const TOKEN_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 
 /// 从持久化文件加载 upload token，不存在或损坏时生成新 token 并写入。
 /// token 格式：32 字节 ASCII 字母数字，由 xorshift64 PRNG 生成。
-/// 路径通常为 /data/wlan0-bootstrap/upload-token，属于持久化 data 分区，
+/// 路径通常为 /persist/wlan0-bootstrap/upload-token，属于独立持久化分区，
 /// 重启后保持不变，确保 URL 中的 token 参数对同一设备稳定有效。
 pub fn load_or_create(path: &Path) -> std::io::Result<String> {
     if let Ok(existing) = fs::read_to_string(path) {

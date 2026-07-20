@@ -59,7 +59,7 @@
 - 开机自启后先尝试连接已知网络。
 - 扫描不到已知网络，或已知网络全部连接失败，才进入 Soft AP 配网。
 - Web UI 只服务于配网流程，不做长期管理后台。
-- 首次配网后的成功页不是长期入口；业务服务访问方式必须持久化到 `/data/wlan0-bootstrap/access.json` 和 `/data/wlan0-bootstrap/access.txt`，供 `wlan0-bootstrap -i` 在 terminal 中打印。
+- 首次配网后的成功页不是长期入口；业务服务访问方式必须持久化到 `/persist/wlan0-bootstrap/access.json` 和 `/persist/wlan0-bootstrap/access.txt`，供 `wlan0-bootstrap -i` 在 terminal 中打印。
 - 状态播报由本程序发布状态事件，音频、屏幕、LED 等提示由外部程序订阅并执行。
 
 ## 当前状态
@@ -68,8 +68,8 @@
 
 - 支持 `/etc/wlan0-bootstrap/config.toml` 和 `--config`，内置配置仅作为 fallback。
 - 启动后会加载已知 Wi-Fi 列表，先扫描并尝试连接已知网络，失败后进入 Soft AP 配网。
-- 已知网络列表由程序维护，默认保存到 `/data/wlan0-bootstrap/networks.toml`。
-- 最近一次成功联网后的业务服务入口保存到 `/data/wlan0-bootstrap/access.json` 和 `/data/wlan0-bootstrap/access.txt`。
+- 已知网络列表由程序维护，默认保存到 `/persist/wlan0-bootstrap/networks.toml`。
+- 最近一次成功联网后的业务服务入口保存到 `/persist/wlan0-bootstrap/access.json` 和 `/persist/wlan0-bootstrap/access.txt`。
 - 不再执行全局 `killall -9`，默认检测到已有 `wpa_supplicant` 控制 socket 会报 `InterfaceBusy`。
 - 状态快照写入 `/run/wlan0-bootstrap/status.json`，事件通过 Unix socket 发布。
 - Web API 已提供 `/api/scan`、`/api/status`、`/api/connect`，真实连接结果通过状态轮询表达。

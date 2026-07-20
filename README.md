@@ -15,7 +15,7 @@
 9. 设备连接家庭 Wi-Fi；如果平台支持 `wlan0_ap + wlan0` 并发，配网 AP 会在连接成功后短时保留。
 10. 成功页展示业务服务的 `http://<STA IP>:<端口>/` 主入口，并把 `.local` 地址作为备用入口。
 11. 联网后发布 mDNS 主机名和 HTTP 服务，便于在局域网重新发现设备。
-12. 业务服务访问入口会持久化到 `/data/wlan0-bootstrap/access.json` 和 `/data/wlan0-bootstrap/access.txt`。
+12. 业务服务访问入口会持久化到 `/persist/wlan0-bootstrap/access.json` 和 `/persist/wlan0-bootstrap/access.txt`。
 13. 状态通过本地文件和 Unix socket 事件流发布给外部程序。
 
 本项目不是完整 NetworkManager 替代品，不代理业务流量，不依赖 App 或云端发现服务。mDNS 是辅助链路；用户访问业务服务的主链路是状态页给出的 IP 地址。
@@ -54,14 +54,14 @@ wlan0-bootstrap --config /path/to/config.toml
 默认已知网络列表：
 
 ```text
-/data/wlan0-bootstrap/networks.toml
+/persist/wlan0-bootstrap/networks.toml
 ```
 
 最近一次成功联网后的业务服务访问入口：
 
 ```text
-/data/wlan0-bootstrap/access.json
-/data/wlan0-bootstrap/access.txt
+/persist/wlan0-bootstrap/access.json
+/persist/wlan0-bootstrap/access.txt
 ```
 
 `access.json` 供程序化消费，`access.txt` 供命令行查询。首次配网成功页只在配网流程中展示；后续设备开机自动连接已知 Wi-Fi 时，可以在设备 terminal 执行：
@@ -107,7 +107,7 @@ path = "/"
 primary = true
 ```
 
-连接成功后 `/api/status` 会返回 `access_urls`，同时程序会把同一份入口持久化到 `/data/wlan0-bootstrap/access.json` 和 `/data/wlan0-bootstrap/access.txt`。每个服务包含 IP 主入口和 mDNS 备用入口，例如：
+连接成功后 `/api/status` 会返回 `access_urls`，同时程序会把同一份入口持久化到 `/persist/wlan0-bootstrap/access.json` 和 `/persist/wlan0-bootstrap/access.txt`。每个服务包含 IP 主入口和 mDNS 备用入口，例如：
 
 ```json
 {
@@ -185,7 +185,7 @@ grep -n '^ssid_prefix\|^password\|^device_id' /etc/wlan0-bootstrap/config.toml
 ```sh
 killall wlan0-bootstrap hostapd dnsmasq wpa_supplicant 2>/dev/null
 iw dev wlan0_ap del 2>/dev/null
-rm -f /data/wlan0-bootstrap/networks.toml
+rm -f /persist/wlan0-bootstrap/networks.toml
 RUST_LOG=debug /root/wlan0-bootstrap
 ```
 
