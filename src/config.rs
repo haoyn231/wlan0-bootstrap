@@ -5,14 +5,15 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-const DEFAULT_CONFIG_PATH: &str = "/etc/wlan0-bootstrap/config.toml";
-const BUILTIN_CONFIG_TOML: &str = include_str!("../configs.toml");
+const DEFAULT_CONFIG_PATH: &str = "/persist/wlan0-bootstrap/config.toml";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AppConfig {
     pub interface: InterfaceConfig,
     pub paths: PathsConfig,
     pub ap: ApConfig,
+    #[serde(default)]
+    pub web: WebConfig,
     #[serde(default)]
     pub provisioning: ProvisioningConfig,
     pub timeouts: TimeoutConfig,
@@ -55,6 +56,11 @@ pub struct ApConfig {
     pub wpa_key_mgmt: String,
     pub wpa_pairwise: String,
     pub rsn_pairwise: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct WebConfig {
+    pub bind_addr: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -241,23 +247,13 @@ fn set_command(current: CliCommand, next: CliCommand) -> Result<CliCommand> {
 
 impl AppConfig {
     pub fn load(options: &CliOptions) -> Result<Self> {
-        // 产品部署优先读取 /etc 下的运行时配置。
-        // 仓库内 configs.toml 只作为开发和缺省兜底，不应成为量产设备的唯一配置来源。
-        let config = match &options.config_path {
-            Some(path) => Self::load_from_path(path)?,
-            None => match Self::load_from_path(Path::new(DEFAULT_CONFIG_PATH)) {
-                Ok(config) => config,
-                Err(err) if is_not_found(&err) => {
-                    tracing::warn!(
-                        "Config file {} not found; using built-in fallback config",
-                        DEFAULT_CONFIG_PATH
-                    );
-                    Self::load_from_str(BUILTIN_CONFIG_TOML)
-                        .context("failed to parse built-in config")?
-                }
-                Err(err) => return Err(err),
-            },
-        };
+        // 量产配置必须来自独立 persist 分区。缺失或损坏时直接失败，
+        // 避免服务在未挂载 persist 时静默使用另一份默认配置。
+        let path = options
+            .config_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new(DEFAULT_CONFIG_PATH));
+        let config = Self::load_from_path(path)?;
 
         config.validate()?;
         Ok(config)
@@ -277,6 +273,24 @@ impl AppConfig {
     pub fn bind_addr(&self) -> Result<SocketAddr> {
         SocketAddr::from_str(&self.ap.bind_addr)
             .with_context(|| format!("invalid AP bind address {}", self.ap.bind_addr))
+    }
+
+    pub fn web_bind_addr(&self) -> Result<SocketAddr> {
+        if let Some(bind_addr) = self
+            .web
+            .bind_addr
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            return SocketAddr::from_str(bind_addr)
+                .with_context(|| format!("invalid web bind address {}", bind_addr));
+        }
+
+        let ap_addr = self.bind_addr()?;
+        Ok(SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            ap_addr.port(),
+        ))
     }
 
     pub fn networks_path(&self) -> PathBuf {
@@ -374,16 +388,17 @@ impl AppConfig {
             }
         }
         self.bind_addr()?;
+        let web_addr = self.web_bind_addr()?;
+        if web_addr.port() == 0 {
+            return Err(anyhow!("web.bind_addr port must be greater than zero"));
+        }
+        if !web_addr.ip().is_unspecified() {
+            return Err(anyhow!(
+                "web.bind_addr must use a wildcard address for process-lifetime access"
+            ));
+        }
         Ok(())
     }
-}
-
-fn is_not_found(err: &anyhow::Error) -> bool {
-    err.chain().any(|source| {
-        source
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
-    })
 }
 
 #[cfg(test)]
@@ -446,6 +461,42 @@ http_service_name = "wlan bootstrap"
 "#,
         )
         .expect("test config should parse")
+    }
+
+    #[test]
+    fn old_configs_derive_wildcard_web_bind_from_ap_port() {
+        let config = valid_config();
+
+        assert_eq!(
+            config.web_bind_addr().unwrap(),
+            SocketAddr::from_str("0.0.0.0:80").unwrap()
+        );
+    }
+
+    #[test]
+    fn explicit_web_bind_addr_is_used() {
+        let mut config = valid_config();
+        config.web.bind_addr = Some("[::]:8080".to_string());
+
+        assert_eq!(
+            config.web_bind_addr().unwrap(),
+            SocketAddr::from_str("[::]:8080").unwrap()
+        );
+    }
+
+    #[test]
+    fn validate_rejects_invalid_zero_or_non_wildcard_web_bind_addr() {
+        let mut config = valid_config();
+        config.web.bind_addr = Some("not-an-address".to_string());
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.web.bind_addr = Some("0.0.0.0:0".to_string());
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.web.bind_addr = Some("192.168.100.1:80".to_string());
+        assert!(config.validate().is_err());
     }
 
     #[test]

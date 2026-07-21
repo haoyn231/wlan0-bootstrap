@@ -108,7 +108,7 @@ impl MdnsPublisher {
 
 pub async fn build_discovery_info(config: &AppConfig, address: &str) -> Result<DiscoveryInfo> {
     let hostname = resolve_discovery_hostname(config).await?;
-    let http_port = config.bind_addr()?.port();
+    let http_port = config.web_bind_addr()?.port();
     Ok(DiscoveryInfo {
         hostname,
         address: address.to_string(),

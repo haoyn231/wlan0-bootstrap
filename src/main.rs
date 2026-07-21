@@ -18,7 +18,7 @@ use networks::{KnownNetworks, NetworkStore};
 use status::{ErrorReason, StatusPublisher};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use web_server::ProvisioningExit;
+use web_server::{ProvisioningController, ProvisioningExit, WebServer};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -80,10 +80,32 @@ async fn main() -> Result<()> {
         return Err(err);
     }
 
-    let result = tokio::select! {
-        result = run_loop(backend.clone(), status, known_networks, store) => result,
-        signal = wait_for_shutdown_signal() => signal,
+    let mut web_server = match WebServer::start(
+        backend.clone(),
+        status.clone(),
+        known_networks.clone(),
+        store.clone(),
+    )
+    .await
+    {
+        Ok(server) => server,
+        Err(err) => {
+            backend.shutdown().await;
+            return Err(err);
+        }
     };
+    let provisioning = web_server.controller();
+
+    let result = tokio::select! {
+        result = run_loop(backend.clone(), status, known_networks, store, provisioning) => result,
+        signal = wait_for_shutdown_signal() => signal,
+        web_result = web_server.wait_for_exit() => {
+            web_result.context("web server stopped unexpectedly")
+        },
+    };
+    if let Err(err) = web_server.stop().await {
+        tracing::warn!("failed to stop web server: {}", err);
+    }
     backend.shutdown().await;
     result
 }
@@ -122,6 +144,7 @@ async fn run_loop(
     status: Arc<StatusPublisher>,
     known_networks: Arc<Mutex<KnownNetworks>>,
     store: NetworkStore,
+    provisioning: ProvisioningController,
 ) -> Result<()> {
     loop {
         // 主循环先走 STA 扫描和已知网络自动连接。
@@ -145,30 +168,15 @@ async fn run_loop(
             .await?;
 
         backend.start_provisioning_ap().await?;
-        let provisioning_exit = web_server::run_server(
-            backend.clone(),
-            status.clone(),
-            known_networks.clone(),
-            store.clone(),
-        )
-        .await?;
+        let provisioning_exit = provisioning
+            .begin_session(backend.config().timeouts.provisioning_idle_seconds)
+            .await
+            .wait()
+            .await;
 
         match provisioning_exit {
-            ProvisioningExit::Connected => {
-                // Web 服务只在连接成功后退出；这里拿到的是目标 STA SSID。
-                // 空闲超时会走 IdleTimeout 分支，避免误监控 AP SSID。
-                let snapshot = status.snapshot().await;
-                if let Some(ssid) = snapshot.ssid {
-                    handle_connected(
-                        &backend,
-                        &status,
-                        ConnectedInfo {
-                            ssid,
-                            ip: snapshot.address,
-                        },
-                    )
-                    .await;
-                }
+            ProvisioningExit::Connected(info) => {
+                handle_connected(&backend, &status, info).await;
             }
             ProvisioningExit::IdleTimeout => {
                 tracing::info!("provisioning idle timeout reached; restarting scan cycle");
@@ -195,41 +203,12 @@ async fn wait_for_shutdown_signal() -> Result<()> {
 
 async fn handle_connected(
     backend: &Arc<WpaCtrlBackend>,
-    status: &Arc<StatusPublisher>,
+    _status: &Arc<StatusPublisher>,
     info: ConnectedInfo,
 ) {
-    let port = match backend.config().bind_addr() {
-        Ok(addr) => addr.port(),
-        Err(err) => {
-            let _ = status.set_mdns_failed(None, err.to_string()).await;
-            backend.monitor_until_disconnected(&info.ssid).await;
-            backend.stop_discovery().await;
-            return;
-        }
-    };
-
-    let connected_server = match web_server::run_connected_server(status.clone(), port).await {
-        Ok(server) => Some(server),
-        Err(err) => {
-            tracing::warn!("failed to start connected web server: {}", err);
-            let _ = status
-                .set_mdns_failed(None, format!("http server unavailable: {}", err))
-                .await;
-            None
-        }
-    };
-
-    if connected_server.is_some() {
-        let _ = backend.publish_connected_discovery(&info).await;
-    }
+    let _ = backend.publish_connected_discovery(&info).await;
     backend.monitor_until_disconnected(&info.ssid).await;
     backend.stop_discovery().await;
-
-    if let Some(server) = connected_server {
-        if let Err(err) = server.stop().await {
-            tracing::warn!("failed to stop connected web server: {}", err);
-        }
-    }
 }
 
 async fn try_known_networks(
