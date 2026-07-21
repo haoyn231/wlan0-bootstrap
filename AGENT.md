@@ -66,7 +66,7 @@
 
 当前代码已经从早期 Soft AP 配网原型推进到可在目标设备上验证的 AP/STA 并发优先 bootstrap 守护进程：
 
-- 支持 `/etc/wlan0-bootstrap/config.toml` 和 `--config`，内置配置仅作为 fallback。
+- 支持 `/persist/wlan0-bootstrap/config.toml` 和 `--config`，生产环境配置缺失时直接失败。
 - 启动后会加载已知 Wi-Fi 列表，先扫描并尝试连接已知网络，失败后进入 Soft AP 配网。
 - 已知网络列表由程序维护，默认保存到 `/persist/wlan0-bootstrap/networks.toml`。
 - 最近一次成功联网后的业务服务入口保存到 `/persist/wlan0-bootstrap/access.json` 和 `/persist/wlan0-bootstrap/access.txt`。

@@ -1,0 +1,93 @@
+#!/bin/sh
+
+PERSIST_ROOT="${PERSIST_ROOT:-/persist}"
+DATA_DIR="${DATA_DIR:-$PERSIST_ROOT/wlan0-bootstrap}"
+LEGACY_DATA_DIR="${LEGACY_DATA_DIR:-/data/wlan0-bootstrap}"
+LEGACY_CONFIG="${LEGACY_CONFIG:-/etc/wlan0-bootstrap/config.toml}"
+FACTORY_CONFIG="${FACTORY_CONFIG:-/usr/share/wlan0-bootstrap/config.toml}"
+SCHEMA_VERSION="2"
+SCHEMA_FILE="$DATA_DIR/.schema-version"
+
+log_msg() {
+	echo "wlan0-bootstrap-persist: $*" >&2
+}
+
+is_mounted() {
+	if [ "${PERSIST_ASSUME_MOUNTED:-0}" = 1 ]; then
+		return 0
+	fi
+	mountpoint -q "$PERSIST_ROOT"
+}
+
+copy_if_missing() {
+	src=$1
+	dst=$2
+	label=$3
+
+	[ ! -e "$dst" ] || return 0
+	[ -f "$src" ] && [ ! -L "$src" ] || return 1
+
+	tmp="$DATA_DIR/.${label}.migrate.$$"
+	rm -f "$tmp"
+	if install -m 0600 "$src" "$tmp" && mv -f "$tmp" "$dst"; then
+		log_msg "migrated $src to $dst"
+		return 0
+	fi
+
+	rm -f "$tmp"
+	log_msg "failed to migrate $src"
+	return 1
+}
+
+if ! is_mounted; then
+	log_msg "$PERSIST_ROOT is not mounted; refusing to write configuration into the root filesystem"
+	exit 1
+fi
+
+mkdir -p "$DATA_DIR"
+chmod 0700 "$DATA_DIR"
+
+# 配置只在 persist 中不存在时导入。旧 /etc 配置优先，保留现场修改；
+# 新设备或没有旧配置的设备使用当前固件随附的只读模板。
+if [ ! -e "$DATA_DIR/config.toml" ]; then
+	if [ -f "$LEGACY_CONFIG" ] && [ ! -L "$LEGACY_CONFIG" ]; then
+		copy_if_missing "$LEGACY_CONFIG" "$DATA_DIR/config.toml" config || exit 1
+	elif [ -f "$FACTORY_CONFIG" ] && [ ! -L "$FACTORY_CONFIG" ]; then
+		copy_if_missing "$FACTORY_CONFIG" "$DATA_DIR/config.toml" config || exit 1
+	else
+		log_msg "no configuration source found for $DATA_DIR/config.toml"
+		exit 1
+	fi
+fi
+[ -f "$DATA_DIR/config.toml" ] && [ ! -L "$DATA_DIR/config.toml" ] && [ -s "$DATA_DIR/config.toml" ] || {
+	log_msg "$DATA_DIR/config.toml is not a non-empty regular file"
+	exit 1
+}
+chmod 0600 "$DATA_DIR/config.toml"
+
+# 旧固件把凭证写在 userdata。仅在 persist 中不存在同名文件时导入，
+# 这样升级后补迁移不会覆盖已经在 persist 中更新过的数据。
+for name in networks.toml access.json access.txt upload-token device-id; do
+	src="$LEGACY_DATA_DIR/$name"
+	dst="$DATA_DIR/$name"
+	if [ -e "$dst" ]; then
+		[ -f "$dst" ] && [ ! -L "$dst" ] || {
+			log_msg "persistent state is not a regular file: $dst"
+			exit 1
+		}
+		chmod 0600 "$dst"
+		continue
+	fi
+	[ -e "$src" ] || continue
+	if ! copy_if_missing "$src" "$dst" "$name"; then
+		log_msg "legacy state is not a regular file: $src"
+		exit 1
+	fi
+done
+
+# 所有配置和状态迁移都成功后才推进 schema，避免半迁移被误判为完成。
+tmp="$DATA_DIR/.schema-version.tmp.$$"
+printf '%s\n' "$SCHEMA_VERSION" >"$tmp"
+chmod 0600 "$tmp"
+mv -f "$tmp" "$SCHEMA_FILE"
+

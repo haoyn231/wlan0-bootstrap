@@ -1,5 +1,5 @@
 # Default config for wlan0-bootstrap.
-# The Buildroot package installs this file as /etc/wlan0-bootstrap/config.toml.
+# The production image installs this config into /persist/wlan0-bootstrap/config.toml.
 
 [interface]
 name = "wlan0"
@@ -24,6 +24,9 @@ wpa = 2
 wpa_key_mgmt = "WPA-PSK"
 wpa_pairwise = "CCMP"
 rsn_pairwise = "CCMP"
+
+[web]
+bind_addr = "0.0.0.0:80"
 
 [timeouts]
 scan_seconds = 10

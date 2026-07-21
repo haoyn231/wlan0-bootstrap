@@ -11,9 +11,8 @@ Environment:
   LOCAL_BIN=target/${TARGET}/release/wlan0-bootstrap
   CONFIG=configs.toml
   REMOTE_BIN=/root/wlan0-bootstrap
-  REMOTE_CONFIG=/etc/wlan0-bootstrap/config.toml
-  INSTALL_INIT=0                          Also install SDK /etc/init.d/S45wlan0-bootstrap.
-  SDK_ROOT=                               SDK checkout root, auto-detected by default.
+  REMOTE_CONFIG=/persist/wlan0-bootstrap/config.toml
+  INSTALL_INIT=0                          Also install /etc/init.d/S45wlan0-bootstrap.
   STOP_EXISTING=1                         Stop old wlan0-bootstrap/hostapd/dnsmasq first.
   START_AFTER=0                           Start REMOTE_BIN after deploy.
 
@@ -32,24 +31,11 @@ fi
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
 
-find_sdk_root() {
-  local dir="${repo_root}"
-  while [[ "${dir}" != "/" ]]; do
-    if [[ -f "${dir}/buildroot/package/rockchip/wlan0-bootstrap/S45wlan0-bootstrap" ]]; then
-      printf '%s\n' "${dir}"
-      return 0
-    fi
-    dir="$(dirname "${dir}")"
-  done
-  return 1
-}
-
-sdk_root="${SDK_ROOT:-$(find_sdk_root || true)}"
 target="${TARGET:-aarch64-unknown-linux-musl}"
 local_bin="${LOCAL_BIN:-${repo_root}/target/${target}/release/wlan0-bootstrap}"
 config="${CONFIG:-${repo_root}/configs.toml}"
 remote_bin="${REMOTE_BIN:-/root/wlan0-bootstrap}"
-remote_config="${REMOTE_CONFIG:-/etc/wlan0-bootstrap/config.toml}"
+remote_config="${REMOTE_CONFIG:-/persist/wlan0-bootstrap/config.toml}"
 install_init="${INSTALL_INIT:-0}"
 stop_existing="${STOP_EXISTING:-1}"
 start_after="${START_AFTER:-0}"
@@ -80,7 +66,7 @@ if [[ "${device_count}" != "1" ]]; then
 fi
 
 if [[ "${stop_existing}" == "1" ]]; then
-  adb shell "killall wlan0-bootstrap hostapd dnsmasq 2>/dev/null || true; iw dev wlan0_ap del 2>/dev/null || true"
+  adb shell "killall wlan0-bootstrap hostapd 2>/dev/null || true; if [ -f /run/wlan0-bootstrap/dnsmasq.pid ]; then kill \$(cat /run/wlan0-bootstrap/dnsmasq.pid) 2>/dev/null || true; fi; iw dev wlan0_ap del 2>/dev/null || true"
 fi
 
 echo "Deploying binary to ${remote_bin}..."
@@ -92,11 +78,7 @@ adb shell "mkdir -p '$(dirname "${remote_config}")'"
 adb push "${config}" "${remote_config}"
 
 if [[ "${install_init}" == "1" ]]; then
-  if [[ -z "${sdk_root}" ]]; then
-    echo "missing SDK root; set SDK_ROOT to install the Buildroot init script" >&2
-    exit 1
-  fi
-  init_script="${sdk_root}/buildroot/package/rockchip/wlan0-bootstrap/S45wlan0-bootstrap"
+  init_script="${repo_root}/buildroot/package/S45wlan0-bootstrap"
   require_file "${init_script}"
   echo "Installing init script to /etc/init.d/S45wlan0-bootstrap..."
   adb shell "mkdir -p /etc/init.d"

@@ -7,16 +7,18 @@
 1. 开机自启。
 2. 加载运行时配置。
 3. 加载已知 Wi-Fi 列表。
-4. 启动 `wpa_supplicant`。
-5. 先扫描附近 Wi-Fi。
-6. 如果扫描到已知网络，自动连接并运行 DHCP。
-7. 如果没有可用已知网络，或全部连接失败，进入 Soft AP 配网模式。
-8. 用户通过 Web UI 提交新的 Wi-Fi。
-9. 设备连接家庭 Wi-Fi；如果平台支持 `wlan0_ap + wlan0` 并发，配网 AP 会在连接成功后短时保留。
-10. 成功页展示业务服务的 `http://<STA IP>:<端口>/` 主入口，并把 `.local` 地址作为备用入口。
-11. 联网后发布 mDNS 主机名和 HTTP 服务，便于在局域网重新发现设备。
-12. 业务服务访问入口会持久化到 `/persist/wlan0-bootstrap/access.json` 和 `/persist/wlan0-bootstrap/access.txt`。
-13. 状态通过本地文件和 Unix socket 事件流发布给外部程序。
+4. 启动进程级 Web Server，固定监听 `[web].bind_addr`（默认 `0.0.0.0:80`）。
+5. 启动 `wpa_supplicant`。
+6. 先扫描附近 Wi-Fi。
+7. 如果扫描到已知网络，自动连接并运行 DHCP。
+8. 如果没有可用已知网络，或全部连接失败，进入 Soft AP 配网模式。
+9. 用户可通过 Soft AP 或 USB RNDIS Web UI 提交新的 Wi-Fi。
+10. 设备连接家庭 Wi-Fi；如果平台支持 `wlan0_ap + wlan0` 并发，配网 AP 会在连接成功后短时保留。
+11. Soft AP 关闭后，Web Server 仍可通过 USB `192.168.100.1` 或 STA 地址访问。
+12. 成功页展示业务服务的 `http://<STA IP>:<端口>/` 主入口，并把 `.local` 地址作为备用入口。
+13. 联网后发布 mDNS 主机名和 HTTP 服务，便于在局域网重新发现设备。
+14. 业务服务访问入口会持久化到 `/persist/wlan0-bootstrap/access.json` 和 `/persist/wlan0-bootstrap/access.txt`。
+15. 状态通过本地文件和 Unix socket 事件流发布给外部程序。
 
 本项目不是完整 NetworkManager 替代品，不代理业务流量，不依赖 App 或云端发现服务。mDNS 是辅助链路；用户访问业务服务的主链路是状态页给出的 IP 地址。
 
@@ -38,7 +40,7 @@
 默认运行时配置路径：
 
 ```text
-/etc/wlan0-bootstrap/config.toml
+/persist/wlan0-bootstrap/config.toml
 ```
 
 也可以通过命令行指定：
@@ -47,7 +49,7 @@
 wlan0-bootstrap --config /path/to/config.toml
 ```
 
-如果默认配置不存在，程序会使用编译进二进制的 fallback 配置，也就是仓库里的 `configs.toml`。
+默认配置缺失、不可读或内容无效时，程序会直接退出，避免在 persist 未挂载时使用另一份配置继续运行。
 
 ## 持久化数据
 
@@ -135,9 +137,16 @@ primary = true
 
 如果没有配置 `[[services]]`，Web UI 和 `access.txt` 只显示诊断入口。
 
-## Web 配网
+## Web 配网与 USB 访问
 
-Web UI 在 Soft AP 配网模式中启动。AP 内 DNS 会劫持到配网页，`http://192.168.4.1/` 是固定 fallback，`http://headcam.setup/` 仅保证在 AP 内可用。
+Web Server 在守护进程启动后只启动一次，默认监听 `[web].bind_addr = "0.0.0.0:80"`，不会再跟随 Soft AP 启停。可用入口包括：
+
+- Soft AP：`http://192.168.4.1/`
+- USB RNDIS：`http://192.168.100.1/`
+- 联网后：`http://<STA IP>/`
+- 调试：`adb forward tcp:18080 tcp:80` 后访问 `http://127.0.0.1:18080/`
+
+AP 内 DNS 会劫持到配网页，`http://headcam.setup/` 仅保证在 AP 内可用。USB RNDIS 与 AP/STA 并行，由系统的单一 configfs 复合 gadget 同时提供 ADB、ACM 和 RNDIS；不要再启动 `g_ether` 或第二套 gadget 脚本。
 
 主要 API：
 
@@ -147,6 +156,8 @@ Web UI 在 Soft AP 配网模式中启动。AP 内 DNS 会劫持到配网页，`h
 - `POST /api/connect`
 
 `GET /api/scan` 返回当前扫描缓存。`POST /api/scan` 会在 `wlan0_ap + wlan0` 并发配网模式下触发一次新的 STA 扫描并刷新缓存；如果当前回退到单接口 AP 模式，会返回错误，避免扫描打断配网 AP。
+
+`GET/POST /api/scan` 和 `POST /api/connect` 只在配网会话有效时开放；设备已联网或正在自动重连时返回 `409`，避免 USB/STA 请求与 Wi-Fi 主状态机竞争。静态 UI、`/api/status`、`/api/backend_kind` 和 `/api/qr` 在整个进程生命周期内可访问。
 
 `POST /api/connect` 只表示请求已接收，真实连接结果通过 `/api/status` 查询。
 
@@ -171,13 +182,13 @@ wlan0-bootstrap --config /path/to/config.toml -i
 手动在设备上运行时，程序优先读取：
 
 ```text
-/etc/wlan0-bootstrap/config.toml
+/persist/wlan0-bootstrap/config.toml
 ```
 
-只有这个文件不存在时，才会使用二进制内置的 fallback 配置。Soft AP 名称以实际读取到的 `ssid_prefix` 和 `[discovery].device_id` 为准，密码以实际读取到的配置为准，可以在设备上确认：
+该文件缺失时程序会直接失败，不再静默回退到二进制内置配置。Soft AP 名称以实际读取到的 `ssid_prefix` 和 `[discovery].device_id` 为准，密码以实际读取到的配置为准，可以在设备上确认：
 
 ```sh
-grep -n '^ssid_prefix\|^password\|^device_id' /etc/wlan0-bootstrap/config.toml
+grep -n '^ssid_prefix\|^password\|^device_id' /persist/wlan0-bootstrap/config.toml
 ```
 
 如果要强制进入配网 AP 流程，需要先清掉已知网络，否则设备可能开机直接连接已保存的 Wi-Fi：
@@ -199,7 +210,7 @@ connecting STA while retaining provisioning AP
 STA connection succeeded with provisioning AP retained
 ```
 
-如果日志显示 `hostapd started: interface=wlan0` 或 `switching from provisioning AP to STA connection`，说明没有走并发保留路径；需要检查运行的二进制是否为最新版本、`/etc/wlan0-bootstrap/config.toml` 是否存在，以及配置中是否启用了 `concurrent_ap_sta_enabled`。
+如果日志显示 `hostapd started: interface=wlan0` 或 `switching from provisioning AP to STA connection`，说明没有走并发保留路径；需要检查运行的二进制是否为最新版本、`/persist/wlan0-bootstrap/config.toml` 是否存在，以及配置中是否启用了 `concurrent_ap_sta_enabled`。
 
 ## 构建
 

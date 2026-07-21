@@ -2,7 +2,9 @@
 
 本文档用于在真实 Buildroot 设备上验证 `wlan0-bootstrap` 的完整功能。测试目标不是只确认二进制能运行，而是覆盖核心产品行为：
 
-- Web UI / API 配网是否可用。
+- Web UI / API 是否在 daemon 整个生命周期内可用。
+- USB RNDIS 与 ADB 是否在同一个复合 gadget 中并行工作。
+- Soft AP 关闭后是否仍能通过 `http://192.168.100.1/` 访问配网页和状态 API。
 - 成功页是否展示业务服务 IP 主入口。
 - 配网成功后 AP 保留倒计时是否符合配置。
 - 成功连接后是否持久化已知 Wi-Fi。
@@ -149,14 +151,14 @@ cat /run/wlan0-bootstrap/status.json
 ```sh
 killall wlan0-bootstrap hostapd dnsmasq wpa_supplicant 2>/dev/null
 iw dev wlan0_ap del 2>/dev/null
-rm -f /data/wlan0-bootstrap/networks.toml
+mv /persist/wlan0-bootstrap/networks.toml /persist/wlan0-bootstrap/networks.toml.test-backup 2>/dev/null || true
 RUST_LOG=debug /root/wlan0-bootstrap
 ```
 
 注意：
 
 - `/etc/wlan0-bootstrap/config.toml` 存在时，Soft AP 密码以该文件为准，不再使用二进制 fallback 配置。
-- 如果 `/data/wlan0-bootstrap/networks.toml` 里已有目标 Wi-Fi，程序可能直接进入 `Connected`，不会启动配网 AP。
+- 如果 `/persist/wlan0-bootstrap/networks.toml` 里已有目标 Wi-Fi，程序可能直接进入 `Connected`，不会启动配网 AP。测试时移动到备份文件，不要直接删除凭据。
 
 手机或电脑连接 Soft AP：
 
@@ -207,11 +209,13 @@ http://<STA IP>:1080/
 脚本行为：
 
 - 推送二进制。
-- 推送调试配置。
-- 将 `bind_addr` 改为 `0.0.0.0:80`。
+- 推送包含 `[web].bind_addr = "0.0.0.0:80"` 的调试配置。
 - 通过 `adb forward tcp:18080 tcp:80` 暴露设备 Web API。
 - 调用 `/api/status`、`/api/connect`。
 - 轮询直到 `Connected` 或失败。
+- 连接成功、AP 关闭后继续验证 `/api/status` 和静态 UI 可访问。
+
+注意：ADB forward 只验证应用的常驻监听行为，不能代替真实 RNDIS 主机链路验收。
 
 通过标准：
 
@@ -226,14 +230,49 @@ http://<STA IP>:1080/
 STOP_AFTER_CONNECTED=0 .github/skills/debug-buildroot-adb/scripts/adb-provision-api.sh "目标SSID" "目标WiFi密码"
 ```
 
-## 5. 已知 Wi-Fi 持久化
+## 5. USB RNDIS 与常驻 Web Server
+
+目标：确认 USB 网卡、ADB 和 Web Server 互不影响，并且 Soft AP 关闭后 USB 管理入口仍然存在。
+
+设备侧通过 ADB 检查：
+
+```sh
+cat /etc/profile.d/usbdevice.sh
+cat /var/run/.usbdevice 2>/dev/null || true
+ls -l /sys/kernel/config/usb_gadget/rockchip/configs/b.1/
+cat /sys/kernel/config/usb_gadget/rockchip/UDC
+ip -4 addr show dev usb0
+cat /var/run/dnsmasq-usb0.pid
+ps -ef | grep -E 'adbd|dnsmasq'
+```
+
+通过标准：
+
+- 只有一个 configfs gadget 和一个 UDC owner。
+- 同一 configuration 内存在 `ffs.adb`、ACM 和 RNDIS function。
+- `usb0` 地址是 `192.168.100.1/24`。
+- USB dnsmasq 使用 `/var/run/dnsmasq-usb0.pid` 且只绑定 `usb0`；AP dnsmasq 可同时存在。
+- `adb devices` 在 RNDIS 枚举后仍显示设备。
+
+主机识别新出现的 USB 网卡，确认获得或手动配置 `192.168.100.6/24`，然后执行：
+
+```bash
+curl http://192.168.100.1/api/status
+curl http://192.168.100.1/
+```
+
+在该入口提交 Wi-Fi 后，持续访问直到状态为 `Connected`、AP 保留倒计时结束且 `wlan0_ap` 消失。此后两个 URL 仍须可访问，`POST /api/connect` 在非配网会话返回 `409`，同时 ADB 保持在线。
+
+拔插 USB 并重复上述检查。若测试主机环境无法看到 RNDIS 接口，只能分别记录“ADB forward 应用层通过”和“设备侧 gadget/usb0/dnsmasq 通过”，不能将其描述为真实 USB HTTP 链路通过。
+
+## 6. 已知 Wi-Fi 持久化
 
 目标：确认连接成功后会写入已知网络，并且重启后能自动连接。
 
 第一次配网成功后检查：
 
 ```sh
-cat /data/wlan0-bootstrap/networks.toml
+cat /persist/wlan0-bootstrap/networks.toml
 ```
 
 通过标准：
@@ -301,7 +340,7 @@ cat /run/wlan0-bootstrap/status.json
 - `ssid` 在 AP 阶段为 AP SSID，在连接阶段为目标 SSID。
 - `address` 在 AP 阶段为 Web 绑定地址，在连接成功后为设备 IP。
 - 连接成功后 `access_urls[].urls.ip` 指向 `http://<STA IP>:<业务端口><path>`。
-- `/data/wlan0-bootstrap/access.json` 和 `/data/wlan0-bootstrap/access.txt` 会同步更新。
+- `/persist/wlan0-bootstrap/access.json` 和 `/persist/wlan0-bootstrap/access.txt` 会同步更新。
 - `wlan0-bootstrap -i` 能打印业务服务 IP 主入口和 mDNS 备用入口。
 - `provisioning_ap.retained=true` 时，`remaining_seconds` 会递减。
 - 失败时 `last_error.reason` 为结构化枚举，例如 `interface_busy`、`dhcp_failed`、`ap_start_failed`。

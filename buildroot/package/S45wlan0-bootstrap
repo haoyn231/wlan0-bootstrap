@@ -1,0 +1,68 @@
+#!/bin/sh
+
+DAEMON="/usr/bin/wlan0-bootstrap"
+CONFIG="/persist/wlan0-bootstrap/config.toml"
+PERSIST_PREPARE="/usr/libexec/wlan0-bootstrap-persist-prepare"
+PIDFILE="/var/run/wlan0-bootstrap.pid"
+LOGFILE="/var/log/wlan0-bootstrap.log"
+IFACE="wlan0"
+IFACE_TIMEOUT_SECONDS="${IFACE_TIMEOUT_SECONDS:-30}"
+
+log_msg() {
+	echo "$1" >>"$LOGFILE"
+}
+
+wait_for_iface() {
+	count=0
+	while [ "$count" -lt "$IFACE_TIMEOUT_SECONDS" ]; do
+		[ -d "/sys/class/net/$IFACE" ] && return 0
+		sleep 1
+		count=$((count + 1))
+	done
+
+	log_msg "wlan0-bootstrap: /sys/class/net/$IFACE not found after ${IFACE_TIMEOUT_SECONDS}s"
+	return 1
+}
+
+start() {
+	printf "Starting wlan0-bootstrap (background): "
+	mkdir -p /run/wlan0-bootstrap /var/log
+
+	if ! "$PERSIST_PREPARE" >>"$LOGFILE" 2>&1 || [ ! -s "$CONFIG" ]; then
+		echo "FAIL"
+		return 1
+	fi
+
+	# wlan0 comes up asynchronously, so this wait must not block boot.
+	(
+		if wait_for_iface; then
+			start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- --config "$CONFIG" >>"$LOGFILE" 2>&1
+		fi
+	) &
+	echo "OK"
+}
+
+stop() {
+	printf "Stopping wlan0-bootstrap: "
+	start-stop-daemon -K -p "$PIDFILE"
+	[ $? = 0 ] && echo "OK" || echo "FAIL"
+}
+
+case "$1" in
+	start)
+		start
+		;;
+	stop)
+		stop
+		;;
+	restart)
+		stop
+		sleep 1
+		start
+		;;
+	*)
+		echo "Usage: $0 {start|stop|restart}"
+		exit 1
+		;;
+esac
+
