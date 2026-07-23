@@ -1,5 +1,5 @@
 use super::{ConnectedInfo, WpaCtrlBackend};
-use crate::status::{ErrorReason, ProvisioningApStatus, WifiState};
+use crate::status::{ErrorReason, WifiState};
 use crate::structs::ConnectionRequest;
 use anyhow::{anyhow, Result};
 
@@ -15,10 +15,9 @@ impl WpaCtrlBackend {
             self.config.ap.bind_addr,
             self.config.ap.gateway_cidr
         );
-        self.stop_discovery().await;
         self.set_provisioning_state(WifiState::ProvisioningApStarting, None, None)
             .await?;
-        if let Err(err) = self.start_ap().await {
+        if let Err(err) = self.start_provisioning_ap_services().await {
             let message = err.to_string();
             self.status
                 .set_error(ErrorReason::ApStartFailed, message.clone(), None)
@@ -31,28 +30,7 @@ impl WpaCtrlBackend {
             Some(self.config.ap.bind_addr.clone()),
         )
         .await?;
-        self.status
-            .set_provisioning_ap_status(ProvisioningApStatus {
-                retained: self.provisioning_ap_retained().await,
-                remaining_seconds: None,
-                interface: self.current_ap_interface().await,
-                concurrent: self.provisioning_ap_retained().await,
-            })
-            .await?;
         Ok(())
-    }
-
-    pub async fn stop_provisioning_ap(&self) -> Result<()> {
-        let result = self.stop_ap().await;
-        self.status
-            .set_provisioning_ap_status(ProvisioningApStatus {
-                retained: false,
-                remaining_seconds: None,
-                interface: None,
-                concurrent: false,
-            })
-            .await?;
-        result
     }
 
     async fn set_provisioning_state(
@@ -63,7 +41,15 @@ impl WpaCtrlBackend {
     ) -> Result<()> {
         // 如果刚经历连接失败，恢复 AP 时保留 last_error，方便 Web UI 展示失败原因。
         // 普通进入 AP 时没有 last_error，保留行为不会引入额外状态。
-        if self.status.snapshot().await.last_error.is_some() {
+        if self
+            .status
+            .snapshot()
+            .await
+            .network
+            .observed
+            .last_error
+            .is_some()
+        {
             self.status
                 .set_state_retaining_error(state, ssid, address)
                 .await
@@ -100,20 +86,15 @@ impl WpaCtrlBackend {
                     return Ok(info);
                 }
                 Err(err) => {
+                    if !self.config.network_policy.allow_provisioning_tdm_fallback {
+                        return Err(err);
+                    }
                     tracing::warn!(
                         "concurrent AP+STA connection failed; falling back to stop-AP flow: ssid={} error={}",
                         request.ssid,
                         err
                     );
                     let _ = self.stop_ap().await;
-                    self.status
-                        .set_provisioning_ap_status(ProvisioningApStatus {
-                            retained: false,
-                            remaining_seconds: None,
-                            interface: None,
-                            concurrent: false,
-                        })
-                        .await?;
                 }
             }
         }
@@ -124,14 +105,6 @@ impl WpaCtrlBackend {
             request.ssid
         );
         let _ = self.stop_ap().await;
-        self.status
-            .set_provisioning_ap_status(ProvisioningApStatus {
-                retained: false,
-                remaining_seconds: None,
-                interface: None,
-                concurrent: false,
-            })
-            .await?;
         if let Err(err) = self.apply_bcmdhd_mode_switch_reset_quirk("ap_to_sta").await {
             // AP->STA 复位属于平台兼容性补丁，失败时继续交给 wpa_supplicant 尝试连接。
             // 这样不会因为一个补丁命令失败而直接丢掉 Web 配网流程的 AP 回退能力。

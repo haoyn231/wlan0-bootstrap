@@ -4,6 +4,8 @@
 [interface]
 name = "wlan0"
 ap_name = "wlan0_ap"
+ethernet = ["eth0"]
+usb = ["usb0"]
 
 [paths]
 data_dir = "/persist/wlan0-bootstrap"
@@ -24,6 +26,30 @@ wpa = 2
 wpa_key_mgmt = "WPA-PSK"
 wpa_pairwise = "CCMP"
 rsn_pairwise = "CCMP"
+
+[business_ap]
+ssid = "wlan0-business"
+password = "12345678"
+gateway_cidr = "192.168.5.1/24"
+dhcp_range = "192.168.5.100,192.168.5.200,12h"
+hw_mode = "g"
+channel = 6
+wpa = 2
+wpa_key_mgmt = "WPA-PSK"
+wpa_pairwise = "CCMP"
+rsn_pairwise = "CCMP"
+
+[network_policy]
+sta_enabled = true
+business_ap_enabled = false
+provision_on_sta_failure = true
+allow_provisioning_tdm_fallback = true
+lease_max_ttl_seconds = 3600
+observer_interval_seconds = 5
+interface_priority = ["business_ap", "provisioning_ap", "ethernet", "usb", "station"]
+
+[control]
+group = "root"
 
 [web]
 bind_addr = "0.0.0.0:80"
@@ -73,9 +99,27 @@ port = 1080
 path = "/"
 primary = true
 
+[services.health]
+kind = "tcp"
+path = "/health"
+method = "GET"
+success_status_min = 200
+success_status_max = 399
+interval_seconds = 10
+timeout_ms = 2000
+
 [[services]]
 id = "ego-upload"
 name = "上传录制数据"
 port = 8000
 path = "/"
 query = "token={device_token}"
+
+[services.health]
+kind = "http"
+path = "/health"
+method = "GET"
+success_status_min = 200
+success_status_max = 399
+interval_seconds = 10
+timeout_ms = 2000

@@ -1,7 +1,6 @@
 use super::{ConnectedInfo, WpaCtrlBackend};
-use crate::access_info::{persist_access_info, PersistedAccessInfo};
 use crate::networks::KnownNetwork;
-use crate::status::{build_service_access_urls, WifiState};
+use crate::status::WifiState;
 use crate::structs::ConnectionRequest;
 use anyhow::{anyhow, Context, Result};
 use std::time::Duration;
@@ -18,28 +17,27 @@ impl WpaCtrlBackend {
         self.connect_station(&request).await
     }
 
-    pub async fn monitor_until_disconnected(&self, ssid: &str) {
-        // 当前监控策略保持简单：轮询 wpa_supplicant 的 STATUS。
-        // 一旦不再是 COMPLETED，就回到主循环重新扫描和决策。
-        loop {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            let status = match self.send_cmd("STATUS").await {
-                Ok(status) => status,
-                Err(err) => {
-                    tracing::warn!("failed to poll connection status: {}", err);
-                    continue;
-                }
-            };
+    pub async fn connect_request(&self, request: &ConnectionRequest) -> Result<ConnectedInfo> {
+        self.status
+            .set_state(WifiState::ConnectingKnown, Some(request.ssid.clone()), None)
+            .await?;
+        self.connect_station(request).await
+    }
 
-            if parse_wpa_state(&status) != Some("COMPLETED") {
-                self.stop_discovery().await;
-                let _ = self
-                    .status
-                    .set_state(WifiState::Reconnecting, Some(ssid.to_string()), None)
-                    .await;
-                break;
-            }
+    pub async fn stop_station(&self) -> Result<()> {
+        // 停用 STA 只断开本程序配置的关联并清理地址；wpa_supplicant 进程仍由 daemon 持有，
+        // 后续 lease 或持久 desired state 再次启用时无需重做进程归属接管。
+        let _ = self.send_cmd("DISCONNECT").await;
+        if self.current_ap_interface().await.as_deref() != Some(self.config.interface.name.as_str())
+        {
+            self.flush_interface_ipv4().await?;
         }
+        self.status.clear_station(true).await
+    }
+
+    pub async fn station_is_connected(&self) -> Result<bool> {
+        let status = self.send_cmd("STATUS").await?;
+        Ok(parse_wpa_state(&status) == Some("COMPLETED"))
     }
 
     pub(super) async fn connect_station(
@@ -93,29 +91,6 @@ impl WpaCtrlBackend {
                 connected.ip.clone(),
             )
             .await?;
-        let hostname = self.status.snapshot().await.hostname;
-        let access_urls = build_service_access_urls(
-            &self.config.services,
-            connected.ip.as_deref(),
-            hostname.as_deref(),
-            Some(self.upload_token.as_str()),
-        );
-        self.status.set_access_urls(access_urls.clone()).await?;
-        let access_info = PersistedAccessInfo::new(
-            request.ssid.clone(),
-            connected.ip.clone(),
-            hostname,
-            access_urls,
-        );
-        if let Err(err) = persist_access_info(
-            &self.config.access_info_path(),
-            &self.config.access_text_path(),
-            &access_info,
-        )
-        .await
-        {
-            tracing::warn!("failed to persist access information: {}", err);
-        }
         Ok(connected)
     }
 

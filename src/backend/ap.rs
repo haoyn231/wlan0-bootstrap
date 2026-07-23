@@ -1,17 +1,33 @@
 use super::WpaCtrlBackend;
+use crate::status::ApRole;
 use anyhow::{anyhow, Context, Result};
 use std::path::Path;
 use std::time::Duration;
 use tokio::fs;
 use tokio::process::{Child, Command};
 
+#[derive(Debug, Clone)]
+struct ApSettings {
+    role: ApRole,
+    ssid: String,
+    password: String,
+    gateway_cidr: String,
+    dhcp_range: String,
+    hw_mode: String,
+    channel: u8,
+    wpa: u8,
+    wpa_key_mgmt: String,
+    wpa_pairwise: String,
+    rsn_pairwise: String,
+}
+
 impl WpaCtrlBackend {
-    pub(super) async fn start_ap(&self) -> Result<()> {
+    async fn start_ap(&self, settings: &ApSettings) -> Result<()> {
         let preferred_iface = self.provisioning_ap_interface();
         if self.config.provisioning.concurrent_ap_sta_enabled
             && preferred_iface != self.config.interface.name
         {
-            match self.start_ap_on_interface(&preferred_iface).await {
+            match self.start_ap_on_interface(settings, &preferred_iface).await {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     tracing::warn!(
@@ -25,11 +41,11 @@ impl WpaCtrlBackend {
             }
         }
 
-        self.start_ap_on_interface(&self.config.interface.name)
+        self.start_ap_on_interface(settings, &self.config.interface.name)
             .await
     }
 
-    async fn start_ap_on_interface(&self, iface: &str) -> Result<()> {
+    async fn start_ap_on_interface(&self, settings: &ApSettings, iface: &str) -> Result<()> {
         // AP/DHCP 仍然调用系统 hostapd 和 dnsmasq。
         // 这里不做内置 AP 或 DHCP server，实现边界保持清晰。
         tracing::info!("preparing AP services on {}", iface);
@@ -39,12 +55,10 @@ impl WpaCtrlBackend {
         if iface == self.config.interface.name {
             self.apply_bcmdhd_mode_switch_reset_quirk("to_ap").await?;
         }
-        let ap_ssid = self.provisioning_ap_ssid().await?;
-
         let output = Command::new(&self.config.commands.ip)
             .arg("addr")
             .arg("add")
-            .arg(&self.config.ap.gateway_cidr)
+            .arg(&settings.gateway_cidr)
             .arg("dev")
             .arg(iface)
             .output()
@@ -57,25 +71,21 @@ impl WpaCtrlBackend {
                 return Err(anyhow!("failed to assign AP address: {}", stderr));
             }
         }
-        tracing::info!(
-            "assigned AP address {} to {}",
-            self.config.ap.gateway_cidr,
-            iface
-        );
+        tracing::info!("assigned AP address {} to {}", settings.gateway_cidr, iface);
 
         // 这里的 wpa_passphrase 是 hostapd 配置项，表示 Soft AP 的接入密码；
         // 它不是 wpa_passphrase 命令，也不参与 STA 已知网络密码的持久化。
         let hostapd_conf = format!(
             "interface={}\nssid={}\nwpa={}\nwpa_passphrase={}\nhw_mode={}\nchannel={}\nwpa_key_mgmt={}\nwpa_pairwise={}\nrsn_pairwise={}\n",
             iface,
-            ap_ssid,
-            self.config.ap.wpa,
-            self.config.ap.password,
-            self.config.ap.hw_mode,
-            self.config.ap.channel,
-            self.config.ap.wpa_key_mgmt,
-            self.config.ap.wpa_pairwise,
-            self.config.ap.rsn_pairwise
+            settings.ssid,
+            settings.wpa,
+            settings.password,
+            settings.hw_mode,
+            settings.channel,
+            settings.wpa_key_mgmt,
+            settings.wpa_pairwise,
+            settings.rsn_pairwise
         );
         fs::write(&self.config.paths.hostapd_config, hostapd_conf.as_bytes())
             .await
@@ -96,17 +106,15 @@ impl WpaCtrlBackend {
         tracing::info!(
             "hostapd started: interface={} ssid={} channel={}",
             iface,
-            ap_ssid,
-            self.config.ap.channel
+            settings.ssid,
+            settings.channel
         );
 
-        let ap_ip = self
-            .config
-            .ap
+        let ap_ip = settings
             .gateway_cidr
             .split_once('/')
             .map(|(ip, _)| ip)
-            .unwrap_or(self.config.ap.gateway_cidr.as_str());
+            .unwrap_or(settings.gateway_cidr.as_str());
         let dnsmasq = Command::new(&self.config.commands.dnsmasq)
             // 目标设备可能已经在 usb0 等调试网口上运行 DHCP 服务。
             // dnsmasq 必须限制在本程序管理的 Wi-Fi 接口和 AP 网关地址上，
@@ -116,7 +124,7 @@ impl WpaCtrlBackend {
             .arg(format!("--listen-address={}", ap_ip))
             .arg(format!(
                 "--dhcp-range={}",
-                format_dnsmasq_dhcp_range(iface, &self.config.ap.dhcp_range)
+                format_dnsmasq_dhcp_range(iface, &settings.dhcp_range)
             ))
             .arg("--local=/setup/")
             .arg(format!("--address=/headcam.setup/{}", ap_ip))
@@ -133,11 +141,49 @@ impl WpaCtrlBackend {
             "dnsmasq started: interface={} listen_address={} dhcp_range={}",
             iface,
             ap_ip,
-            format_dnsmasq_dhcp_range(iface, &self.config.ap.dhcp_range)
+            format_dnsmasq_dhcp_range(iface, &settings.dhcp_range)
         );
 
         *self.current_ap_interface.lock().await = Some(iface.to_string());
+        *self.current_ap_gateway_cidr.lock().await = Some(settings.gateway_cidr.clone());
+        *self.current_ap_role.lock().await = Some(settings.role);
         Ok(())
+    }
+
+    pub async fn start_business_ap(&self) -> Result<()> {
+        let ap = &self.config.business_ap;
+        let settings = ApSettings {
+            role: ApRole::Business,
+            ssid: ap.ssid.clone(),
+            password: ap.password.clone(),
+            gateway_cidr: ap.gateway_cidr.clone(),
+            dhcp_range: ap.dhcp_range.clone(),
+            hw_mode: ap.hw_mode.clone(),
+            channel: ap.channel,
+            wpa: ap.wpa,
+            wpa_key_mgmt: ap.wpa_key_mgmt.clone(),
+            wpa_pairwise: ap.wpa_pairwise.clone(),
+            rsn_pairwise: ap.rsn_pairwise.clone(),
+        };
+        self.start_ap(&settings).await
+    }
+
+    pub async fn start_provisioning_ap_services(&self) -> Result<()> {
+        let ap = &self.config.ap;
+        let settings = ApSettings {
+            role: ApRole::Provisioning,
+            ssid: self.provisioning_ap_ssid().await?,
+            password: ap.password.clone(),
+            gateway_cidr: ap.gateway_cidr.clone(),
+            dhcp_range: ap.dhcp_range.clone(),
+            hw_mode: ap.hw_mode.clone(),
+            channel: ap.channel,
+            wpa: ap.wpa,
+            wpa_key_mgmt: ap.wpa_key_mgmt.clone(),
+            wpa_pairwise: ap.wpa_pairwise.clone(),
+            rsn_pairwise: ap.rsn_pairwise.clone(),
+        };
+        self.start_ap(&settings).await
     }
 
     pub(super) fn provisioning_ap_interface(&self) -> String {
@@ -148,7 +194,7 @@ impl WpaCtrlBackend {
         }
     }
 
-    pub(super) async fn provisioning_ap_ssid(&self) -> Result<String> {
+    pub async fn provisioning_ap_ssid(&self) -> Result<String> {
         // Soft AP 名称和 mDNS hostname 复用配置里的 device_id 后缀。
         // 量产首次启动时该字段可为空，现场写入编号并重启后再追加到名称上。
         Ok(crate::discovery::format_ap_ssid(
@@ -165,6 +211,10 @@ impl WpaCtrlBackend {
 
     pub async fn current_ap_interface(&self) -> Option<String> {
         self.current_ap_interface.lock().await.clone()
+    }
+
+    pub async fn stop_active_ap(&self) -> Result<()> {
+        self.stop_ap().await
     }
 
     async fn ensure_ap_interface(&self, iface: &str) -> Result<()> {
@@ -355,6 +405,12 @@ impl WpaCtrlBackend {
             .await
             .clone()
             .unwrap_or_else(|| self.provisioning_ap_interface());
+        let gateway_cidr = self
+            .current_ap_gateway_cidr
+            .lock()
+            .await
+            .clone()
+            .unwrap_or_else(|| self.config.ap.gateway_cidr.clone());
         if let Some(mut child) = self.dnsmasq.lock().await.take() {
             tracing::info!("stopping dnsmasq for provisioning AP");
             let _ = child.kill().await;
@@ -367,7 +423,7 @@ impl WpaCtrlBackend {
         let output = Command::new(&self.config.commands.ip)
             .arg("addr")
             .arg("del")
-            .arg(&self.config.ap.gateway_cidr)
+            .arg(&gateway_cidr)
             .arg("dev")
             .arg(&iface)
             .output()
@@ -382,11 +438,7 @@ impl WpaCtrlBackend {
                 return Err(anyhow!("failed to remove AP address: {}", stderr));
             }
         } else {
-            tracing::info!(
-                "removed AP address {} from {}",
-                self.config.ap.gateway_cidr,
-                iface
-            );
+            tracing::info!("removed AP address {} from {}", gateway_cidr, iface);
         }
 
         match fs::remove_file(&self.config.paths.hostapd_config).await {
@@ -401,6 +453,8 @@ impl WpaCtrlBackend {
 
         self.delete_created_ap_interface(&iface).await?;
         *self.current_ap_interface.lock().await = None;
+        *self.current_ap_gateway_cidr.lock().await = None;
+        *self.current_ap_role.lock().await = None;
         Ok(())
     }
 

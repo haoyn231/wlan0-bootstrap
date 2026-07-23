@@ -4,7 +4,7 @@ use std::path::Path;
 use tokio::fs;
 use tokio::process::Command;
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct DeviceProfile {
     pub board_model: Option<String>,
     pub compatible: Vec<String>,
@@ -14,7 +14,7 @@ pub struct DeviceProfile {
     pub quirks: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct InterfaceProfile {
     pub name: String,
     pub mac: Option<String>,

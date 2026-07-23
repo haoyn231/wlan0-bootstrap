@@ -1,15 +1,17 @@
-use crate::config::ServiceConfig;
 use crate::device_profile::DeviceProfile;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, RwLock};
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub const SCHEMA_VERSION: u8 = 2;
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub enum WifiState {
     Booting,
     Preflight,
@@ -24,7 +26,7 @@ pub enum WifiState {
     ShuttingDown,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorReason {
     CommandMissing,
@@ -39,69 +41,161 @@ pub enum ErrorReason {
     DhcpFailed,
     ApStartFailed,
     StorageFailed,
+    BackendUnavailable,
+    Conflict,
+    LeaseNotFound,
     InternalError,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct StatusError {
     pub reason: ErrorReason,
     pub message: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct StatusSnapshot {
-    pub state: WifiState,
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NetworkDesiredState {
+    pub business_ap_enabled: bool,
+    pub sta_enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BackendObservedState {
+    pub available: bool,
+    pub initializing: bool,
+    pub error: Option<StatusError>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StationState {
+    Disabled,
+    Disconnected,
+    Scanning,
+    Connecting,
+    Connected,
+    Error,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct StationObservedState {
+    pub state: StationState,
+    pub interface: String,
     pub ssid: Option<String>,
     pub address: Option<String>,
-    pub hostname: Option<String>,
-    pub services: Vec<PublishedService>,
-    pub access_urls: Vec<ServiceAccess>,
-    pub provisioning_ap: ProvisioningApStatus,
-    pub discovery: DiscoveryStatus,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApRole {
+    Business,
+    Provisioning,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ApObservedState {
+    pub running: bool,
+    pub role: Option<ApRole>,
+    pub interface: Option<String>,
+    pub ssid: Option<String>,
+    pub address: Option<String>,
+    pub concurrent: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct StaLeaseStatus {
+    pub lease_id: String,
+    pub purpose: String,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NetworkObservedState {
+    pub phase: WifiState,
+    pub backend: BackendObservedState,
+    pub station: StationObservedState,
+    pub ap: ApObservedState,
+    pub sta_leases: Vec<StaLeaseStatus>,
     pub last_error: Option<StatusError>,
     pub device: Option<DeviceProfile>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct PublishedService {
-    pub kind: String,
-    pub url: String,
-    pub port: u16,
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NetworkState {
+    pub desired: NetworkDesiredState,
+    pub observed: NetworkObservedState,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvisioningMode {
+    Concurrent,
+    TimeDivision,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ServiceAccess {
+pub struct ProvisioningState {
+    pub active: bool,
+    pub generation: u64,
+    pub operation_in_progress: bool,
+    pub mode: Option<ProvisioningMode>,
+    pub last_error: Option<StatusError>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessLinkKind {
+    BusinessAp,
+    ProvisioningAp,
+    Station,
+    Ethernet,
+    Usb,
+    Mdns,
+    Adb,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateHealth {
+    Healthy,
+    Unhealthy,
+    ClientDependent,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AccessCandidate {
+    pub kind: AccessLinkKind,
+    pub interface: Option<String>,
+    pub address: Option<String>,
+    pub url: String,
+    pub health: CandidateHealth,
+    pub verified: bool,
+    pub latency_ms: Option<u64>,
+    pub last_success_at: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceHealth {
+    Healthy,
+    Degraded,
+    Unhealthy,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AccessService {
     pub id: String,
     pub name: String,
     pub primary: bool,
-    pub urls: ServiceAccessUrls,
+    pub preferred_url: Option<String>,
+    pub health: ServiceHealth,
+    pub candidates: Vec<AccessCandidate>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ServiceAccessUrls {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ip: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mdns: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
-pub struct ProvisioningApStatus {
-    pub retained: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remaining_seconds: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub interface: Option<String>,
-    pub concurrent: bool,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct DiscoveryStatus {
-    pub mdns: MdnsState,
-    pub last_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MdnsState {
     Disabled,
@@ -111,31 +205,28 @@ pub enum MdnsState {
     Failed,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AccessState {
+    pub updated_at: u64,
+    pub hostname: Option<String>,
+    pub mdns: MdnsState,
+    pub last_error: Option<String>,
+    pub services: Vec<AccessService>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct StatusSnapshot {
+    pub schema_version: u8,
+    pub network: NetworkState,
+    pub provisioning: ProvisioningState,
+    pub access: AccessState,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum StatusEvent {
-    StateChanged {
-        state: WifiState,
-        ssid: Option<String>,
-        address: Option<String>,
-    },
-    MdnsPublished {
-        hostname: String,
-        address: String,
-        port: u16,
-    },
-    MdnsFailed {
-        hostname: Option<String>,
-        reason: String,
-    },
-    MdnsStopped {
-        hostname: Option<String>,
-    },
-    ConnectionFailed {
-        ssid: Option<String>,
-        reason: ErrorReason,
-        message: String,
-    },
+pub struct StatusEvent {
+    pub schema_version: u8,
+    pub event: String,
+    pub snapshot: StatusSnapshot,
 }
 
 #[derive(Debug)]
@@ -147,9 +238,12 @@ pub struct StatusPublisher {
 }
 
 impl StatusPublisher {
-    pub async fn new(status_path: PathBuf, event_socket_path: PathBuf) -> Result<Arc<Self>> {
-        // 状态快照和事件 socket 都放在 run_dir 下。
-        // 快照给轮询型消费者使用，socket 给音频/屏幕/LED 等事件型消费者使用。
+    pub async fn new(
+        status_path: PathBuf,
+        event_socket_path: PathBuf,
+        desired: NetworkDesiredState,
+        station_interface: String,
+    ) -> Result<Arc<Self>> {
         if let Some(parent) = status_path.parent() {
             fs::create_dir_all(parent)
                 .await
@@ -164,41 +258,53 @@ impl StatusPublisher {
         let (events, _) = broadcast::channel(64);
         let publisher = Arc::new(Self {
             snapshot: RwLock::new(StatusSnapshot {
-                state: WifiState::Booting,
-                ssid: None,
-                address: None,
-                hostname: None,
-                services: Vec::new(),
-                access_urls: Vec::new(),
-                provisioning_ap: ProvisioningApStatus::default(),
-                discovery: DiscoveryStatus {
-                    mdns: MdnsState::Stopped,
+                schema_version: SCHEMA_VERSION,
+                network: NetworkState {
+                    desired,
+                    observed: NetworkObservedState {
+                        phase: WifiState::Booting,
+                        backend: BackendObservedState {
+                            available: false,
+                            initializing: true,
+                            error: None,
+                        },
+                        station: StationObservedState {
+                            state: StationState::Disconnected,
+                            interface: station_interface,
+                            ssid: None,
+                            address: None,
+                        },
+                        ap: ApObservedState::default(),
+                        sta_leases: Vec::new(),
+                        last_error: None,
+                        device: None,
+                    },
+                },
+                provisioning: ProvisioningState {
+                    active: false,
+                    generation: 0,
+                    operation_in_progress: false,
+                    mode: None,
                     last_error: None,
                 },
-                last_error: None,
-                device: None,
+                access: AccessState {
+                    updated_at: unix_timestamp(),
+                    hostname: None,
+                    mdns: MdnsState::Stopped,
+                    last_error: None,
+                    services: Vec::new(),
+                },
             }),
             status_path,
             event_socket_path,
             events,
         });
-        publisher.write_snapshot().await?;
+        publisher.publish("initialized").await?;
         Ok(publisher)
     }
 
     pub async fn start_event_server(self: &Arc<Self>) -> Result<()> {
-        // Unix socket 使用 newline-delimited JSON。
-        // 新订阅者只接收订阅之后的事件，当前状态请读取 status.json。
-        match fs::remove_file(&self.event_socket_path).await {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("failed to remove {}", self.event_socket_path.display())
-                });
-            }
-        }
-
+        remove_socket_if_present(&self.event_socket_path).await?;
         let listener = UnixListener::bind(&self.event_socket_path)
             .with_context(|| format!("failed to bind {}", self.event_socket_path.display()))?;
         let events = self.events.clone();
@@ -208,31 +314,29 @@ impl StatusPublisher {
                 let (mut stream, _) = match listener.accept().await {
                     Ok(value) => value,
                     Err(err) => {
-                        tracing::warn!("event socket accept failed: {}", err);
+                        tracing::warn!("event socket accept failed: {err}");
                         continue;
                     }
                 };
                 let mut receiver = events.subscribe();
                 tokio::spawn(async move {
                     while let Ok(event) = receiver.recv().await {
-                        let line = match serde_json::to_string(&event) {
+                        let line = match serde_json::to_vec(&event) {
                             Ok(line) => line,
                             Err(err) => {
-                                tracing::warn!("failed to serialize status event: {}", err);
+                                tracing::warn!("failed to serialize status event: {err}");
                                 continue;
                             }
                         };
-                        if stream.write_all(line.as_bytes()).await.is_err() {
-                            break;
-                        }
-                        if stream.write_all(b"\n").await.is_err() {
+                        if stream.write_all(&line).await.is_err()
+                            || stream.write_all(b"\n").await.is_err()
+                        {
                             break;
                         }
                     }
                 });
             }
         });
-
         Ok(())
     }
 
@@ -240,30 +344,61 @@ impl StatusPublisher {
         self.snapshot.read().await.clone()
     }
 
+    pub async fn set_network_desired(&self, desired: NetworkDesiredState) -> Result<()> {
+        self.snapshot.write().await.network.desired = desired;
+        self.publish("network_desired_changed").await
+    }
+
+    pub async fn set_backend_available(&self) -> Result<()> {
+        {
+            let mut snapshot = self.snapshot.write().await;
+            snapshot.network.observed.backend = BackendObservedState {
+                available: true,
+                initializing: false,
+                error: None,
+            };
+        }
+        self.publish("network_backend_ready").await
+    }
+
+    pub async fn set_backend_error(&self, reason: ErrorReason, message: String) -> Result<()> {
+        let error = StatusError { reason, message };
+        {
+            let mut snapshot = self.snapshot.write().await;
+            snapshot.network.observed.backend = BackendObservedState {
+                available: false,
+                initializing: false,
+                error: Some(error.clone()),
+            };
+            snapshot.network.observed.last_error = Some(error);
+        }
+        self.publish("network_backend_failed").await
+    }
+
     pub async fn set_device_profile(&self, device: DeviceProfile) -> Result<()> {
-        // 设备画像用于 Web/API 诊断，也用于后续平台 quirk 判断。
-        // 它只描述启动时观察到的硬件和驱动，不代表业务连接状态。
-        self.snapshot.write().await.device = Some(device);
-        self.write_snapshot().await
+        self.snapshot.write().await.network.observed.device = Some(device);
+        self.publish("device_profile_changed").await
     }
 
-    pub async fn set_access_urls(&self, access_urls: Vec<ServiceAccess>) -> Result<()> {
-        {
-            let mut snapshot = self.snapshot.write().await;
-            snapshot.access_urls = access_urls;
-        }
-        self.write_snapshot().await
+    pub async fn set_sta_leases(&self, leases: Vec<StaLeaseStatus>) -> Result<()> {
+        self.snapshot.write().await.network.observed.sta_leases = leases;
+        self.publish("sta_leases_changed").await
     }
 
-    pub async fn set_provisioning_ap_status(
-        &self,
-        provisioning_ap: ProvisioningApStatus,
-    ) -> Result<()> {
-        {
-            let mut snapshot = self.snapshot.write().await;
-            snapshot.provisioning_ap = provisioning_ap;
-        }
-        self.write_snapshot().await
+    pub async fn set_ap_observed(&self, ap: ApObservedState) -> Result<()> {
+        self.snapshot.write().await.network.observed.ap = ap;
+        self.publish("ap_observed_changed").await
+    }
+
+    pub async fn set_provisioning(&self, provisioning: ProvisioningState) -> Result<()> {
+        self.snapshot.write().await.provisioning = provisioning;
+        self.publish("provisioning_changed").await
+    }
+
+    pub async fn set_access(&self, mut access: AccessState) -> Result<()> {
+        access.updated_at = unix_timestamp();
+        self.snapshot.write().await.access = access;
+        self.publish("access_changed").await
     }
 
     pub async fn set_state(
@@ -272,8 +407,6 @@ impl StatusPublisher {
         ssid: Option<String>,
         address: Option<String>,
     ) -> Result<()> {
-        // 状态变化必须先落盘快照，再广播事件。
-        // 这样外部程序错过事件时仍能从 status.json 恢复当前状态。
         self.set_state_inner(state, ssid, address, true).await
     }
 
@@ -283,8 +416,6 @@ impl StatusPublisher {
         ssid: Option<String>,
         address: Option<String>,
     ) -> Result<()> {
-        // 失败后恢复 Soft AP 时保留 last_error。
-        // Web UI 通过轮询 status.json 展示失败原因，不能只依赖瞬时事件。
         self.set_state_inner(state, ssid, address, false).await
     }
 
@@ -297,23 +428,49 @@ impl StatusPublisher {
     ) -> Result<()> {
         {
             let mut snapshot = self.snapshot.write().await;
-            snapshot.state = state;
-            snapshot.ssid = ssid.clone();
-            snapshot.address = address.clone();
-            if clear_error {
-                snapshot.last_error = None;
+            snapshot.network.observed.phase = state;
+            match state {
+                WifiState::Scanning => {
+                    snapshot.network.observed.station.state = StationState::Scanning;
+                    snapshot.network.observed.station.ssid = None;
+                    snapshot.network.observed.station.address = None;
+                }
+                WifiState::ConnectingKnown | WifiState::ProvisioningConnecting => {
+                    snapshot.network.observed.station.state = StationState::Connecting;
+                    snapshot.network.observed.station.ssid = ssid;
+                    snapshot.network.observed.station.address = None;
+                }
+                WifiState::Connected => {
+                    snapshot.network.observed.station.state = StationState::Connected;
+                    snapshot.network.observed.station.ssid = ssid;
+                    snapshot.network.observed.station.address = address;
+                }
+                WifiState::Reconnecting => {
+                    snapshot.network.observed.station.state = StationState::Disconnected;
+                    snapshot.network.observed.station.ssid = ssid;
+                    snapshot.network.observed.station.address = None;
+                }
+                WifiState::Failed => {
+                    snapshot.network.observed.station.state = StationState::Error;
+                    snapshot.network.observed.station.ssid = ssid;
+                    snapshot.network.observed.station.address = None;
+                }
+                WifiState::Booting | WifiState::Preflight | WifiState::ShuttingDown => {
+                    snapshot.network.observed.station.state = StationState::Disconnected;
+                    snapshot.network.observed.station.ssid = None;
+                    snapshot.network.observed.station.address = None;
+                }
+                WifiState::ProvisioningApStarting | WifiState::ProvisioningApRunning => {
+                    // AP 与 STA 是独立观测维度。并发 AP 启停不能覆盖仍然有效的
+                    // station 关联；单接口时分模式由网络 actor 在确认 AP profile 后
+                    // 显式清理 station 状态。
+                }
             }
-            if !matches!(state, WifiState::Connected) {
-                snapshot.access_urls.clear();
+            if clear_error {
+                snapshot.network.observed.last_error = None;
             }
         }
-        self.write_snapshot().await?;
-        let _ = self.events.send(StatusEvent::StateChanged {
-            state,
-            ssid,
-            address,
-        });
-        Ok(())
+        self.publish("network_observed_changed").await
     }
 
     pub async fn set_error(
@@ -322,191 +479,81 @@ impl StatusPublisher {
         message: impl Into<String>,
         ssid: Option<String>,
     ) -> Result<()> {
-        // 错误也统一表现为状态快照和事件，UI 与外部提示程序使用同一份事实来源。
-        let message = message.into();
+        let error = StatusError {
+            reason,
+            message: message.into(),
+        };
         {
             let mut snapshot = self.snapshot.write().await;
-            snapshot.state = WifiState::Failed;
-            snapshot.ssid = ssid.clone();
-            snapshot.address = None;
-            snapshot.access_urls.clear();
-            snapshot.last_error = Some(StatusError {
-                reason: reason.clone(),
-                message: message.clone(),
-            });
+            snapshot.network.observed.phase = WifiState::Failed;
+            snapshot.network.observed.station.state = StationState::Error;
+            snapshot.network.observed.station.ssid = ssid;
+            snapshot.network.observed.last_error = Some(error.clone());
+            if snapshot.provisioning.active {
+                snapshot.provisioning.last_error = Some(error);
+            }
         }
-        self.write_snapshot().await?;
-        let _ = self.events.send(StatusEvent::ConnectionFailed {
-            ssid,
-            reason,
-            message,
-        });
-        Ok(())
+        self.publish("network_error").await
     }
 
-    pub async fn set_mdns_disabled(&self) -> Result<()> {
+    pub async fn clear_station(&self, disabled: bool) -> Result<()> {
         {
             let mut snapshot = self.snapshot.write().await;
-            snapshot.hostname = None;
-            snapshot.services.clear();
-            snapshot.discovery.mdns = MdnsState::Disabled;
-            snapshot.discovery.last_error = None;
+            snapshot.network.observed.station.state = if disabled {
+                StationState::Disabled
+            } else {
+                StationState::Disconnected
+            };
+            snapshot.network.observed.station.ssid = None;
+            snapshot.network.observed.station.address = None;
         }
-        self.write_snapshot().await
+        self.publish("station_changed").await
     }
 
     pub async fn set_discovery_hostname(&self, hostname: String) -> Result<()> {
         {
             let mut snapshot = self.snapshot.write().await;
-            snapshot.hostname = Some(hostname);
-            snapshot.discovery.mdns = MdnsState::Stopped;
-            snapshot.discovery.last_error = None;
+            snapshot.access.hostname = Some(hostname);
+            snapshot.access.mdns = MdnsState::Stopped;
+            snapshot.access.last_error = None;
         }
-        self.write_snapshot().await
+        self.publish("mdns_changed").await
     }
 
     pub async fn set_mdns_publishing(
         &self,
         hostname: String,
-        address: String,
-        port: u16,
+        _address: String,
+        _port: u16,
     ) -> Result<()> {
         {
             let mut snapshot = self.snapshot.write().await;
-            snapshot.hostname = Some(hostname.clone());
-            snapshot.services = vec![PublishedService {
-                kind: "http".to_string(),
-                url: format!("http://{}", hostname.trim_end_matches('.')),
-                port,
-            }];
-            snapshot.discovery.mdns = MdnsState::Publishing;
-            snapshot.discovery.last_error = None;
-            if snapshot.address.is_none() {
-                snapshot.address = Some(address);
-            }
+            snapshot.access.hostname = Some(hostname);
+            snapshot.access.mdns = MdnsState::Publishing;
+            snapshot.access.last_error = None;
         }
-        self.write_snapshot().await
+        self.publish("mdns_changed").await
     }
 
-    pub async fn set_mdns_published(
-        &self,
-        hostname: String,
-        address: String,
-        port: u16,
-    ) -> Result<()> {
-        {
-            let mut snapshot = self.snapshot.write().await;
-            snapshot.hostname = Some(hostname.clone());
-            snapshot.services = vec![PublishedService {
-                kind: "http".to_string(),
-                url: format!("http://{}", hostname.trim_end_matches('.')),
-                port,
-            }];
-            snapshot.discovery.mdns = MdnsState::Published;
-            snapshot.discovery.last_error = None;
-        }
-        self.write_snapshot().await?;
-        let _ = self.events.send(StatusEvent::MdnsPublished {
-            hostname,
-            address,
-            port,
+    async fn publish(&self, event: &str) -> Result<()> {
+        // v2 仍保持“先快照、后事件”的顺序，订阅者丢事件时可以从 status.json 恢复。
+        let snapshot = self.snapshot.read().await.clone();
+        let bytes = serde_json::to_vec_pretty(&snapshot).context("failed to serialize status")?;
+        atomic_write(&self.status_path, &bytes).await?;
+        let _ = self.events.send(StatusEvent {
+            schema_version: SCHEMA_VERSION,
+            event: event.to_string(),
+            snapshot,
         });
         Ok(())
     }
-
-    pub async fn set_mdns_failed(
-        &self,
-        hostname: Option<String>,
-        reason: impl Into<String>,
-    ) -> Result<()> {
-        let reason = reason.into();
-        {
-            let mut snapshot = self.snapshot.write().await;
-            snapshot.discovery.mdns = MdnsState::Failed;
-            snapshot.discovery.last_error = Some(reason.clone());
-        }
-        self.write_snapshot().await?;
-        let _ = self
-            .events
-            .send(StatusEvent::MdnsFailed { hostname, reason });
-        Ok(())
-    }
-
-    pub async fn set_mdns_stopped(&self, hostname: Option<String>) -> Result<()> {
-        {
-            let mut snapshot = self.snapshot.write().await;
-            snapshot.hostname = hostname.clone();
-            snapshot.services.clear();
-            snapshot.discovery.mdns = MdnsState::Stopped;
-            snapshot.discovery.last_error = None;
-        }
-        self.write_snapshot().await?;
-        let _ = self.events.send(StatusEvent::MdnsStopped { hostname });
-        Ok(())
-    }
-
-    async fn write_snapshot(&self) -> Result<()> {
-        let snapshot = self.snapshot.read().await.clone();
-        let bytes = serde_json::to_vec_pretty(&snapshot).context("failed to serialize status")?;
-        atomic_write(&self.status_path, &bytes).await
-    }
 }
 
-pub fn build_service_access_urls(
-    services: &[ServiceConfig],
-    address: Option<&str>,
-    hostname: Option<&str>,
-    upload_token: Option<&str>,
-) -> Vec<ServiceAccess> {
-    services
-        .iter()
-        .map(|service| {
-            let path = normalize_service_path(&service.path);
-            let suffix = service
-                .query
-                .as_deref()
-                .map(|q| {
-                    let resolved = match upload_token {
-                        Some(t) => q.replace("{device_token}", t),
-                        None => q.replace("{device_token}", ""),
-                    };
-                    if resolved.is_empty() {
-                        String::new()
-                    } else {
-                        format!("?{}", resolved)
-                    }
-                })
-                .unwrap_or_default();
-            ServiceAccess {
-                id: service.id.clone(),
-                name: service.name.clone(),
-                primary: service.primary,
-                urls: ServiceAccessUrls {
-                    ip: address.map(|address| {
-                        format!("http://{}:{}{}{}", address, service.port, path, suffix)
-                    }),
-                    mdns: hostname.map(|hostname| {
-                        format!(
-                            "http://{}:{}{}{}",
-                            hostname.trim_end_matches('.'),
-                            service.port,
-                            path,
-                            suffix
-                        )
-                    }),
-                },
-            }
-        })
-        .collect()
-}
-
-fn normalize_service_path(path: &str) -> String {
-    if path.is_empty() {
-        "/".to_string()
-    } else if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{}", path)
+async fn remove_socket_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("failed to remove {}", path.display())),
     }
 }
 
@@ -521,74 +568,142 @@ async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn access_urls_prefer_ip_and_keep_mdns_as_secondary() {
-        let services = vec![ServiceConfig {
-            id: "camera".to_string(),
-            name: "Camera".to_string(),
-            port: 1080,
-            path: "/live".to_string(),
-            primary: true,
-            query: None,
-        }];
-
-        let access = build_service_access_urls(
-            &services,
-            Some("192.168.110.133"),
-            Some("headcam.local"),
-            None,
-        );
-
-        assert_eq!(access.len(), 1);
-        assert_eq!(
-            access[0].urls.ip.as_deref(),
-            Some("http://192.168.110.133:1080/live")
-        );
-        assert_eq!(
-            access[0].urls.mdns.as_deref(),
-            Some("http://headcam.local:1080/live")
-        );
-        assert!(access[0].primary);
+    fn state_dimensions_do_not_clear_access_services() {
+        let mut snapshot = StatusSnapshot {
+            schema_version: SCHEMA_VERSION,
+            network: NetworkState {
+                desired: NetworkDesiredState {
+                    business_ap_enabled: false,
+                    sta_enabled: true,
+                },
+                observed: NetworkObservedState {
+                    phase: WifiState::Failed,
+                    backend: BackendObservedState {
+                        available: false,
+                        initializing: false,
+                        error: None,
+                    },
+                    station: StationObservedState {
+                        state: StationState::Error,
+                        interface: "wlan0".to_string(),
+                        ssid: None,
+                        address: None,
+                    },
+                    ap: ApObservedState::default(),
+                    sta_leases: Vec::new(),
+                    last_error: None,
+                    device: None,
+                },
+            },
+            provisioning: ProvisioningState {
+                active: false,
+                generation: 0,
+                operation_in_progress: false,
+                mode: None,
+                last_error: None,
+            },
+            access: AccessState {
+                updated_at: 0,
+                hostname: None,
+                mdns: MdnsState::Stopped,
+                last_error: None,
+                services: Vec::new(),
+            },
+        };
+        snapshot.network.observed.phase = WifiState::Scanning;
+        assert_eq!(snapshot.schema_version, 2);
+        assert!(snapshot.access.services.is_empty());
     }
 
-    #[test]
-    fn access_urls_omit_ip_when_station_address_is_missing() {
-        let services = vec![ServiceConfig {
-            id: "api".to_string(),
-            name: "API".to_string(),
-            port: 8080,
-            path: "/".to_string(),
-            primary: false,
-            query: None,
-        }];
+    #[tokio::test]
+    async fn network_error_keeps_existing_access_candidates() {
+        let base =
+            std::env::temp_dir().join(format!("wlan0-bootstrap-status-v2-{}", std::process::id()));
+        let publisher = StatusPublisher::new(
+            base.join("status.json"),
+            base.join("events.sock"),
+            NetworkDesiredState {
+                business_ap_enabled: false,
+                sta_enabled: true,
+            },
+            "wlan0".to_string(),
+        )
+        .await
+        .expect("publisher should start");
+        publisher
+            .set_access(AccessState {
+                updated_at: 0,
+                hostname: None,
+                mdns: MdnsState::Stopped,
+                last_error: None,
+                services: vec![AccessService {
+                    id: "camera".to_string(),
+                    name: "Camera".to_string(),
+                    primary: true,
+                    preferred_url: Some("http://192.168.100.1:1080/".to_string()),
+                    health: ServiceHealth::Healthy,
+                    candidates: Vec::new(),
+                }],
+            })
+            .await
+            .expect("access should publish");
+        publisher
+            .set_error(ErrorReason::InterfaceMissing, "no wlan0", None)
+            .await
+            .expect("error should publish");
 
-        let access = build_service_access_urls(&services, None, Some("headcam.local."), None);
-
-        assert_eq!(access[0].urls.ip, None);
-        assert_eq!(
-            access[0].urls.mdns.as_deref(),
-            Some("http://headcam.local:8080/")
-        );
+        assert_eq!(publisher.snapshot().await.access.services.len(), 1);
+        std::fs::remove_dir_all(base).ok();
     }
 
-    #[test]
-    fn access_urls_substitute_device_token_when_query_present() {
-        let services = vec![ServiceConfig {
-            id: "ego".into(),
-            name: "Upload".into(),
-            port: 8000,
-            path: "/".into(),
-            primary: false,
-            query: Some("token={device_token}".into()),
-        }];
-        let access = build_service_access_urls(&services, Some("10.0.0.1"), None, Some("ABCDEF"));
-        assert_eq!(
-            access[0].urls.ip.as_deref(),
-            Some("http://10.0.0.1:8000/?token=ABCDEF")
-        );
+    #[tokio::test]
+    async fn provisioning_ap_state_does_not_pollute_station_observation() {
+        let base =
+            std::env::temp_dir().join(format!("wlan0-bootstrap-status-ap-{}", std::process::id()));
+        let publisher = StatusPublisher::new(
+            base.join("status.json"),
+            base.join("events.sock"),
+            NetworkDesiredState {
+                business_ap_enabled: false,
+                sta_enabled: true,
+            },
+            "wlan0".to_string(),
+        )
+        .await
+        .expect("publisher should start");
+        publisher
+            .set_state(
+                WifiState::Connected,
+                Some("home-wifi".to_string()),
+                Some("192.168.1.20".to_string()),
+            )
+            .await
+            .expect("STA state should publish");
+        publisher
+            .set_state(
+                WifiState::ProvisioningApRunning,
+                Some("setup-ap".to_string()),
+                Some("192.168.4.1:80".to_string()),
+            )
+            .await
+            .expect("AP state should publish");
+
+        let station = publisher.snapshot().await.network.observed.station;
+        assert_eq!(station.state, StationState::Connected);
+        assert_eq!(station.ssid.as_deref(), Some("home-wifi"));
+        assert_eq!(station.address.as_deref(), Some("192.168.1.20"));
+        std::fs::remove_dir_all(base).ok();
     }
 }

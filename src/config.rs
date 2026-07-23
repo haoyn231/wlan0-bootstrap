@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::env;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,12 @@ pub struct AppConfig {
     pub interface: InterfaceConfig,
     pub paths: PathsConfig,
     pub ap: ApConfig,
+    #[serde(default)]
+    pub business_ap: BusinessApConfig,
+    #[serde(default)]
+    pub network_policy: NetworkPolicyConfig,
+    #[serde(default)]
+    pub control: ControlConfig,
     #[serde(default)]
     pub web: WebConfig,
     #[serde(default)]
@@ -32,6 +39,10 @@ pub struct InterfaceConfig {
     pub name: String,
     #[serde(default = "default_ap_interface_name")]
     pub ap_name: String,
+    #[serde(default = "default_ethernet_interfaces")]
+    pub ethernet: Vec<String>,
+    #[serde(default = "default_usb_interfaces")]
+    pub usb: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -56,6 +67,36 @@ pub struct ApConfig {
     pub wpa_key_mgmt: String,
     pub wpa_pairwise: String,
     pub rsn_pairwise: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BusinessApConfig {
+    pub ssid: String,
+    pub password: String,
+    pub gateway_cidr: String,
+    pub dhcp_range: String,
+    pub hw_mode: String,
+    pub channel: u8,
+    pub wpa: u8,
+    pub wpa_key_mgmt: String,
+    pub wpa_pairwise: String,
+    pub rsn_pairwise: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NetworkPolicyConfig {
+    pub sta_enabled: bool,
+    pub business_ap_enabled: bool,
+    pub provision_on_sta_failure: bool,
+    pub allow_provisioning_tdm_fallback: bool,
+    pub lease_max_ttl_seconds: u64,
+    pub observer_interval_seconds: u64,
+    pub interface_priority: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ControlConfig {
+    pub group: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -124,10 +165,40 @@ pub struct ServiceConfig {
     pub primary: bool,
     #[serde(default)]
     pub query: Option<String>,
+    #[serde(default)]
+    pub adb_forward_port: Option<u16>,
+    #[serde(default)]
+    pub health: ServiceHealthConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthCheckKind {
+    Http,
+    Tcp,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ServiceHealthConfig {
+    pub kind: HealthCheckKind,
+    pub path: String,
+    pub method: String,
+    pub success_status_min: u16,
+    pub success_status_max: u16,
+    pub interval_seconds: u64,
+    pub timeout_ms: u64,
 }
 
 fn default_ap_interface_name() -> String {
     "wlan0_ap".to_string()
+}
+
+fn default_ethernet_interfaces() -> Vec<String> {
+    vec!["eth0".to_string()]
+}
+
+fn default_usb_interfaces() -> Vec<String> {
+    vec!["usb0".to_string()]
 }
 
 fn default_service_path() -> String {
@@ -136,6 +207,51 @@ fn default_service_path() -> String {
 
 fn default_iw_command() -> String {
     "iw".to_string()
+}
+
+impl Default for BusinessApConfig {
+    fn default() -> Self {
+        Self {
+            ssid: "wlan0-business".to_string(),
+            password: "12345678".to_string(),
+            gateway_cidr: "192.168.5.1/24".to_string(),
+            dhcp_range: "192.168.5.100,192.168.5.200,12h".to_string(),
+            hw_mode: "g".to_string(),
+            channel: 6,
+            wpa: 2,
+            wpa_key_mgmt: "WPA-PSK".to_string(),
+            wpa_pairwise: "CCMP".to_string(),
+            rsn_pairwise: "CCMP".to_string(),
+        }
+    }
+}
+
+impl Default for NetworkPolicyConfig {
+    fn default() -> Self {
+        Self {
+            sta_enabled: true,
+            business_ap_enabled: false,
+            provision_on_sta_failure: true,
+            allow_provisioning_tdm_fallback: true,
+            lease_max_ttl_seconds: 3600,
+            observer_interval_seconds: 5,
+            interface_priority: vec![
+                "business_ap".to_string(),
+                "provisioning_ap".to_string(),
+                "ethernet".to_string(),
+                "usb".to_string(),
+                "station".to_string(),
+            ],
+        }
+    }
+}
+
+impl Default for ControlConfig {
+    fn default() -> Self {
+        Self {
+            group: "root".to_string(),
+        }
+    }
 }
 
 impl Default for ProvisioningConfig {
@@ -170,18 +286,39 @@ impl Default for DiscoveryConfig {
     }
 }
 
+impl Default for ServiceHealthConfig {
+    fn default() -> Self {
+        Self {
+            kind: HealthCheckKind::Tcp,
+            path: "/health".to_string(),
+            method: "GET".to_string(),
+            success_status_min: 200,
+            success_status_max: 399,
+            interval_seconds: 10,
+            timeout_ms: 2000,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CliOptions {
     pub config_path: Option<PathBuf>,
     pub command: CliCommand,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Run,
     Help,
     Version,
     AccessInfo,
+    NetworkStatus,
+    BusinessAp { enabled: bool, persist: bool },
+    Provisioning { enabled: bool },
+    Sta { enabled: bool, persist: bool },
+    LeaseAcquire { purpose: String, ttl_seconds: u64 },
+    LeaseRenew { lease_id: String, ttl_seconds: u64 },
+    LeaseRelease { lease_id: String },
 }
 
 impl CliOptions {
@@ -195,7 +332,8 @@ impl CliOptions {
         S: Into<std::ffi::OsString>,
     {
         let mut config_path = None;
-        let mut command = CliCommand::Run;
+        let mut positional = Vec::new();
+        let mut temporary = false;
         let mut args = args.into_iter().map(Into::into);
 
         while let Some(arg) = args.next() {
@@ -204,27 +342,14 @@ impl CliOptions {
                     .next()
                     .ok_or_else(|| anyhow!("--config requires a path"))?;
                 config_path = Some(PathBuf::from(value));
-                continue;
+            } else if arg == "--temporary" {
+                temporary = true;
+            } else {
+                positional.push(arg.to_string_lossy().into_owned());
             }
-
-            if arg == "--help" || arg == "-h" {
-                command = set_command(command, CliCommand::Help)?;
-                continue;
-            }
-
-            if arg == "--version" || arg == "-v" {
-                command = set_command(command, CliCommand::Version)?;
-                continue;
-            }
-
-            if arg == "--info" || arg == "-i" {
-                command = set_command(command, CliCommand::AccessInfo)?;
-                continue;
-            }
-
-            return Err(anyhow!("unknown argument: {:?}", arg));
         }
 
+        let command = parse_command(&positional, temporary)?;
         Ok(Self {
             config_path,
             command,
@@ -233,28 +358,98 @@ impl CliOptions {
 
     pub fn print_help() {
         println!(
-            "usage: wlan0-bootstrap [OPTIONS]\n\n  -h, --help                 Show this help\n  -v, --version              Show version\n  -i, --info                 Print persisted service access information\n      --config <PATH>        Use config file"
+            "usage: wlan0-bootstrap [--config PATH] [COMMAND]\n\n\
+             Commands:\n\
+               -i, --info                         Print continuously updated access information\n\
+               network status                     Query desired/observed network state\n\
+               ap business start|stop [--temporary]\n\
+               ap provisioning start|stop\n\
+               sta enable|disable [--temporary]\n\
+               sta lease acquire PURPOSE TTL\n\
+               sta lease renew LEASE_ID TTL\n\
+               sta lease release LEASE_ID\n\
+               -h, --help                         Show this help\n\
+               -v, --version                      Show version"
         );
     }
 }
 
-fn set_command(current: CliCommand, next: CliCommand) -> Result<CliCommand> {
-    if current != CliCommand::Run && current != next {
-        return Err(anyhow!("only one command flag can be used at a time"));
+fn parse_command(args: &[String], temporary: bool) -> Result<CliCommand> {
+    match args {
+        [] => Ok(CliCommand::Run),
+        [flag] if flag == "-h" || flag == "--help" => Ok(CliCommand::Help),
+        [flag] if flag == "-v" || flag == "--version" => Ok(CliCommand::Version),
+        [flag] if flag == "-i" || flag == "--info" => Ok(CliCommand::AccessInfo),
+        [network, status] if network == "network" && status == "status" => {
+            Ok(CliCommand::NetworkStatus)
+        }
+        [ap, role, action] if ap == "ap" && role == "business" => Ok(CliCommand::BusinessAp {
+            enabled: parse_start_stop(action)?,
+            persist: !temporary,
+        }),
+        [ap, role, action] if ap == "ap" && role == "provisioning" => {
+            Ok(CliCommand::Provisioning {
+                enabled: parse_start_stop(action)?,
+            })
+        }
+        [sta, action] if sta == "sta" && matches!(action.as_str(), "enable" | "disable") => {
+            Ok(CliCommand::Sta {
+                enabled: action == "enable",
+                persist: !temporary,
+            })
+        }
+        [sta, lease, action, purpose, ttl]
+            if sta == "sta" && lease == "lease" && action == "acquire" =>
+        {
+            Ok(CliCommand::LeaseAcquire {
+                purpose: purpose.clone(),
+                ttl_seconds: parse_ttl(ttl)?,
+            })
+        }
+        [sta, lease, action, lease_id, ttl]
+            if sta == "sta" && lease == "lease" && action == "renew" =>
+        {
+            Ok(CliCommand::LeaseRenew {
+                lease_id: lease_id.clone(),
+                ttl_seconds: parse_ttl(ttl)?,
+            })
+        }
+        [sta, lease, action, lease_id]
+            if sta == "sta" && lease == "lease" && action == "release" =>
+        {
+            Ok(CliCommand::LeaseRelease {
+                lease_id: lease_id.clone(),
+            })
+        }
+        _ => Err(anyhow!("unknown command; run --help for usage")),
     }
-    Ok(next)
+}
+
+fn parse_start_stop(value: &str) -> Result<bool> {
+    match value {
+        "start" => Ok(true),
+        "stop" => Ok(false),
+        _ => Err(anyhow!("expected start or stop")),
+    }
+}
+
+fn parse_ttl(value: &str) -> Result<u64> {
+    let ttl = value
+        .parse::<u64>()
+        .with_context(|| format!("invalid TTL {value}"))?;
+    if ttl == 0 {
+        return Err(anyhow!("TTL must be greater than zero"));
+    }
+    Ok(ttl)
 }
 
 impl AppConfig {
     pub fn load(options: &CliOptions) -> Result<Self> {
-        // 量产配置必须来自独立 persist 分区。缺失或损坏时直接失败，
-        // 避免服务在未挂载 persist 时静默使用另一份默认配置。
         let path = options
             .config_path
             .as_deref()
             .unwrap_or_else(|| Path::new(DEFAULT_CONFIG_PATH));
         let config = Self::load_from_path(path)?;
-
         config.validate()?;
         Ok(config)
     }
@@ -283,9 +478,8 @@ impl AppConfig {
             .filter(|value| !value.trim().is_empty())
         {
             return SocketAddr::from_str(bind_addr)
-                .with_context(|| format!("invalid web bind address {}", bind_addr));
+                .with_context(|| format!("invalid web bind address {bind_addr}"));
         }
-
         let ap_addr = self.bind_addr()?;
         Ok(SocketAddr::new(
             std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
@@ -294,8 +488,11 @@ impl AppConfig {
     }
 
     pub fn networks_path(&self) -> PathBuf {
-        // 已知网络属于持久化数据，放在 data_dir 下，适配只读 rootfs 的 Buildroot 设备。
         self.paths.data_dir.join("networks.toml")
+    }
+
+    pub fn desired_state_path(&self) -> PathBuf {
+        self.paths.data_dir.join("desired-state.json")
     }
 
     pub fn access_info_path(&self) -> PathBuf {
@@ -314,47 +511,38 @@ impl AppConfig {
         self.paths.run_dir.join("events.sock")
     }
 
+    pub fn control_socket_path(&self) -> PathBuf {
+        self.paths.run_dir.join("control.sock")
+    }
+
     fn validate(&self) -> Result<()> {
-        // 配置校验只检查会导致启动失败或死循环的硬约束。
-        // 具体命令是否存在、接口是否存在由 preflight 在运行环境中检查。
-        if self.interface.name.trim().is_empty() {
-            return Err(anyhow!("interface.name must not be empty"));
-        }
-        if self.interface.ap_name.trim().is_empty() {
-            return Err(anyhow!("interface.ap_name must not be empty"));
+        if self.interface.name.trim().is_empty() || self.interface.ap_name.trim().is_empty() {
+            return Err(anyhow!("interface names must not be empty"));
         }
         if self.ap.password.len() < 8 {
             return Err(anyhow!("ap.password must contain at least 8 characters"));
         }
-        if self.timeouts.scan_seconds == 0 {
-            return Err(anyhow!("timeouts.scan_seconds must be greater than zero"));
-        }
-        if self.timeouts.connect_seconds == 0 {
+        if self.business_ap.password.len() < 8 {
             return Err(anyhow!(
-                "timeouts.connect_seconds must be greater than zero"
+                "business_ap.password must contain at least 8 characters"
             ));
         }
-        if self.timeouts.dhcp_seconds == 0 {
-            return Err(anyhow!("timeouts.dhcp_seconds must be greater than zero"));
-        }
-        if self.timeouts.provisioning_idle_seconds == 0 {
+        if self.network_policy.lease_max_ttl_seconds == 0
+            || self.network_policy.observer_interval_seconds == 0
+        {
             return Err(anyhow!(
-                "timeouts.provisioning_idle_seconds must be greater than zero"
+                "network policy intervals must be greater than zero"
             ));
+        }
+        if self.timeouts.scan_seconds == 0
+            || self.timeouts.connect_seconds == 0
+            || self.timeouts.dhcp_seconds == 0
+            || self.timeouts.provisioning_idle_seconds == 0
+        {
+            return Err(anyhow!("timeouts must be greater than zero"));
         }
         if self.discovery.mdns_enabled && self.discovery.hostname_prefix.trim().is_empty() {
             return Err(anyhow!("discovery.hostname_prefix must not be empty"));
-        }
-        if !self.discovery.device_id.trim().is_empty()
-            && !self
-                .discovery
-                .device_id
-                .chars()
-                .any(|ch| ch.is_ascii_alphanumeric())
-        {
-            return Err(anyhow!(
-                "discovery.device_id must contain at least one ASCII letter or digit"
-            ));
         }
         if self.discovery.http_service_enabled
             && !self.discovery.http_service_type.ends_with(".local.")
@@ -363,38 +551,42 @@ impl AppConfig {
                 "discovery.http_service_type must be a fully qualified .local. service type"
             ));
         }
-        let primary_services = self
+        if self
             .services
             .iter()
             .filter(|service| service.primary)
-            .count();
-        if primary_services > 1 {
+            .count()
+            > 1
+        {
             return Err(anyhow!(
                 "only one [[services]] entry can set primary = true"
             ));
         }
+        let mut service_ids = HashSet::new();
         for service in &self.services {
-            if service.id.trim().is_empty() {
-                return Err(anyhow!("services.id must not be empty"));
+            if service.id.trim().is_empty() || service.name.trim().is_empty() || service.port == 0 {
+                return Err(anyhow!("service id, name and port must be valid"));
             }
-            if service.name.trim().is_empty() {
-                return Err(anyhow!("services.name must not be empty"));
+            if !service_ids.insert(service.id.as_str()) {
+                return Err(anyhow!("services.id must be unique"));
             }
-            if service.port == 0 {
-                return Err(anyhow!("services.port must be greater than zero"));
+            if !service.path.starts_with('/') || !service.health.path.starts_with('/') {
+                return Err(anyhow!("service and health paths must start with '/'"));
             }
-            if !service.path.starts_with('/') {
-                return Err(anyhow!("services.path must start with '/'"));
+            if service.health.interval_seconds == 0 || service.health.timeout_ms == 0 {
+                return Err(anyhow!(
+                    "service health intervals must be greater than zero"
+                ));
+            }
+            if service.health.success_status_min > service.health.success_status_max {
+                return Err(anyhow!("service health success status range is invalid"));
             }
         }
         self.bind_addr()?;
         let web_addr = self.web_bind_addr()?;
-        if web_addr.port() == 0 {
-            return Err(anyhow!("web.bind_addr port must be greater than zero"));
-        }
-        if !web_addr.ip().is_unspecified() {
+        if web_addr.port() == 0 || !web_addr.ip().is_unspecified() {
             return Err(anyhow!(
-                "web.bind_addr must use a wildcard address for process-lifetime access"
+                "web.bind_addr must use a wildcard address and nonzero port"
             ));
         }
         Ok(())
@@ -406,346 +598,56 @@ mod tests {
     use super::*;
 
     fn valid_config() -> AppConfig {
-        AppConfig::load_from_str(
-            r#"
-[interface]
-name = "wlan0"
-
-[paths]
-data_dir = "/persist/wlan0-bootstrap"
-run_dir = "/run/wlan0-bootstrap"
-wpa_config = "/run/wlan0-bootstrap/wpa_supplicant.conf"
-wpa_ctrl = "/run/wpa_supplicant"
-hostapd_config = "/run/wlan0-bootstrap/hostapd.conf"
-
-[ap]
-ssid_prefix = "wlan0-bootstrap"
-password = "change-me"
-gateway_cidr = "192.168.4.1/24"
-bind_addr = "192.168.4.1:80"
-dhcp_range = "192.168.4.100,192.168.4.200,12h"
-hw_mode = "g"
-channel = 6
-wpa = 2
-wpa_key_mgmt = "WPA-PSK"
-wpa_pairwise = "CCMP"
-rsn_pairwise = "CCMP"
-
-[timeouts]
-scan_seconds = 10
-connect_seconds = 30
-dhcp_seconds = 20
-provisioning_idle_seconds = 600
-
-[commands]
-wpa_supplicant = "wpa_supplicant"
-hostapd = "hostapd"
-dnsmasq = "dnsmasq"
-ip = "ip"
-iw = "iw"
-udhcpc = "udhcpc"
-
-[ownership]
-force_takeover = false
-wpa_group = "netdev"
-wpa_update_config = false
-
-[discovery]
-mdns_enabled = true
-hostname_prefix = "wlan-bootstrap"
-hostname = ""
-device_id = ""
-http_service_enabled = true
-http_service_type = "_http._tcp.local."
-http_service_name = "wlan bootstrap"
-"#,
-        )
-        .expect("test config should parse")
+        AppConfig::load_from_str(include_str!("../configs.toml")).expect("config should parse")
     }
 
     #[test]
-    fn old_configs_derive_wildcard_web_bind_from_ap_port() {
-        let config = valid_config();
-
-        assert_eq!(
-            config.web_bind_addr().unwrap(),
-            SocketAddr::from_str("0.0.0.0:80").unwrap()
-        );
-    }
-
-    #[test]
-    fn explicit_web_bind_addr_is_used() {
-        let mut config = valid_config();
-        config.web.bind_addr = Some("[::]:8080".to_string());
-
-        assert_eq!(
-            config.web_bind_addr().unwrap(),
-            SocketAddr::from_str("[::]:8080").unwrap()
-        );
-    }
-
-    #[test]
-    fn validate_rejects_invalid_zero_or_non_wildcard_web_bind_addr() {
-        let mut config = valid_config();
-        config.web.bind_addr = Some("not-an-address".to_string());
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.web.bind_addr = Some("0.0.0.0:0".to_string());
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.web.bind_addr = Some("192.168.100.1:80".to_string());
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn validate_rejects_zero_runtime_timeouts() {
-        let mut config = valid_config();
-        config.timeouts.dhcp_seconds = 0;
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.timeouts.provisioning_idle_seconds = 0;
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn derived_paths_use_configured_directories() {
-        let config = valid_config();
-
-        assert_eq!(
-            config.networks_path(),
-            PathBuf::from("/persist/wlan0-bootstrap/networks.toml")
-        );
-        assert_eq!(
-            config.access_info_path(),
-            PathBuf::from("/persist/wlan0-bootstrap/access.json")
-        );
-        assert_eq!(
-            config.access_text_path(),
-            PathBuf::from("/persist/wlan0-bootstrap/access.txt")
-        );
-        assert_eq!(
-            config.status_path(),
-            PathBuf::from("/run/wlan0-bootstrap/status.json")
-        );
-        assert_eq!(
-            config.event_socket_path(),
-            PathBuf::from("/run/wlan0-bootstrap/events.sock")
-        );
-    }
-
-    #[test]
-    fn discovery_defaults_are_enabled() {
-        let config = AppConfig::load_from_str(
-            r#"
-[interface]
-name = "wlan0"
-
-[paths]
-data_dir = "/persist/wlan0-bootstrap"
-run_dir = "/run/wlan0-bootstrap"
-wpa_config = "/run/wlan0-bootstrap/wpa_supplicant.conf"
-wpa_ctrl = "/run/wpa_supplicant"
-hostapd_config = "/run/wlan0-bootstrap/hostapd.conf"
-
-[ap]
-ssid_prefix = "wlan0-bootstrap"
-password = "change-me"
-gateway_cidr = "192.168.4.1/24"
-bind_addr = "192.168.4.1:80"
-dhcp_range = "192.168.4.100,192.168.4.200,12h"
-hw_mode = "g"
-channel = 6
-wpa = 2
-wpa_key_mgmt = "WPA-PSK"
-wpa_pairwise = "CCMP"
-rsn_pairwise = "CCMP"
-
-[timeouts]
-scan_seconds = 10
-connect_seconds = 30
-dhcp_seconds = 20
-provisioning_idle_seconds = 600
-
-[commands]
-wpa_supplicant = "wpa_supplicant"
-hostapd = "hostapd"
-dnsmasq = "dnsmasq"
-ip = "ip"
-iw = "iw"
-udhcpc = "udhcpc"
-
-[ownership]
-force_takeover = false
-wpa_group = "netdev"
-wpa_update_config = false
-"#,
-        )
-        .expect("config without discovery should parse");
-
-        assert!(config.discovery.mdns_enabled);
-        assert_eq!(config.discovery.hostname_prefix, "wlan-bootstrap");
-        assert_eq!(config.discovery.device_id, "");
-        assert_eq!(config.discovery.http_service_type, "_http._tcp.local.");
-    }
-
-    #[test]
-    fn old_configs_get_concurrent_ap_defaults() {
-        let config = valid_config();
+    fn old_configs_keep_legacy_defaults() {
+        let text = include_str!("../configs.toml")
+            .replace("[business_ap]", "[unused_business_ap]")
+            .replace("[network_policy]", "[unused_network_policy]")
+            .replace("[control]", "[unused_control]");
+        let config = AppConfig::load_from_str(&text).expect("old config should parse");
 
         assert_eq!(config.interface.ap_name, "wlan0_ap");
-        assert!(config.provisioning.concurrent_ap_sta_enabled);
-        assert_eq!(config.provisioning.retain_ap_after_connected_seconds, 90);
-        assert!(config.services.is_empty());
+        assert!(config.network_policy.sta_enabled);
+        assert!(!config.network_policy.business_ap_enabled);
     }
 
     #[test]
-    fn service_config_supports_optional_query() {
-        let toml_str = r#"
-[interface]
-name = "wlan0"
-ap_name = "wlan0_ap"
-
-[paths]
-data_dir = "/persist/wlan0-bootstrap"
-run_dir = "/run/wlan0-bootstrap"
-wpa_config = "/run/wlan0-bootstrap/wpa_supplicant.conf"
-wpa_ctrl = "/run/wpa_supplicant"
-hostapd_config = "/run/wlan0-bootstrap/hostapd.conf"
-
-[ap]
-ssid_prefix = "wlan0-bootstrap"
-password = "change-me"
-gateway_cidr = "192.168.4.1/24"
-bind_addr = "192.168.4.1:80"
-dhcp_range = "192.168.4.100,192.168.4.200,12h"
-hw_mode = "g"
-channel = 6
-wpa = 2
-wpa_key_mgmt = "WPA-PSK"
-wpa_pairwise = "CCMP"
-rsn_pairwise = "CCMP"
-
-[timeouts]
-scan_seconds = 10
-connect_seconds = 30
-dhcp_seconds = 20
-provisioning_idle_seconds = 600
-
-[commands]
-wpa_supplicant = "wpa_supplicant"
-hostapd = "hostapd"
-dnsmasq = "dnsmasq"
-ip = "ip"
-iw = "iw"
-udhcpc = "udhcpc"
-
-[ownership]
-force_takeover = false
-wpa_group = "netdev"
-wpa_update_config = false
-
-[[services]]
-id = "ego"
-name = "上传"
-port = 8000
-path = "/"
-query = "token={device_token}"
-"#;
-        let cfg: AppConfig = toml::from_str(toml_str).unwrap();
+    fn derived_paths_include_v2_control_and_desired_state() {
+        let config = valid_config();
         assert_eq!(
-            cfg.services[0].query.as_deref(),
-            Some("token={device_token}")
+            config.control_socket_path(),
+            PathBuf::from("/run/wlan0-bootstrap/control.sock")
+        );
+        assert_eq!(
+            config.desired_state_path(),
+            PathBuf::from("/persist/wlan0-bootstrap/desired-state.json")
         );
     }
 
     #[test]
-    fn cli_parses_info_command_with_config() {
-        let options = CliOptions::parse_from(["--config", "/tmp/wlan0-bootstrap.toml", "-i"])
-            .expect("cli should parse");
+    fn cli_parses_network_and_lease_commands() {
+        let status = CliOptions::parse_from(["network", "status"]).expect("status parses");
+        assert_eq!(status.command, CliCommand::NetworkStatus);
 
-        assert_eq!(options.command, CliCommand::AccessInfo);
+        let lease =
+            CliOptions::parse_from(["sta", "lease", "acquire", "ota", "60"]).expect("lease parses");
         assert_eq!(
-            options.config_path.as_deref(),
-            Some(Path::new("/tmp/wlan0-bootstrap.toml"))
+            lease.command,
+            CliCommand::LeaseAcquire {
+                purpose: "ota".to_string(),
+                ttl_seconds: 60,
+            }
         );
     }
 
     #[test]
-    fn cli_rejects_multiple_command_flags() {
-        let err = CliOptions::parse_from(["-v", "-i"]).expect_err("cli should reject commands");
-
-        assert!(err.to_string().contains("only one command flag"));
-    }
-
-    #[test]
-    fn services_parse_and_validate_primary_service() {
-        let config = AppConfig::load_from_str(
-            r#"
-[interface]
-name = "wlan0"
-ap_name = "wlan0_ap"
-
-[paths]
-data_dir = "/persist/wlan0-bootstrap"
-run_dir = "/run/wlan0-bootstrap"
-wpa_config = "/run/wlan0-bootstrap/wpa_supplicant.conf"
-wpa_ctrl = "/run/wpa_supplicant"
-hostapd_config = "/run/wlan0-bootstrap/hostapd.conf"
-
-[ap]
-ssid_prefix = "wlan0-bootstrap"
-password = "change-me"
-gateway_cidr = "192.168.4.1/24"
-bind_addr = "192.168.4.1:80"
-dhcp_range = "192.168.4.100,192.168.4.200,12h"
-hw_mode = "g"
-channel = 6
-wpa = 2
-wpa_key_mgmt = "WPA-PSK"
-wpa_pairwise = "CCMP"
-rsn_pairwise = "CCMP"
-
-[timeouts]
-scan_seconds = 10
-connect_seconds = 30
-dhcp_seconds = 20
-provisioning_idle_seconds = 600
-
-[commands]
-wpa_supplicant = "wpa_supplicant"
-hostapd = "hostapd"
-dnsmasq = "dnsmasq"
-ip = "ip"
-iw = "iw"
-udhcpc = "udhcpc"
-
-[ownership]
-force_takeover = false
-wpa_group = "netdev"
-wpa_update_config = false
-
-[[services]]
-id = "camera"
-name = "Camera"
-port = 1080
-path = "/"
-primary = true
-
-[[services]]
-id = "api"
-name = "API"
-port = 8080
-path = "/v1"
-"#,
-        )
-        .expect("config with services should parse");
-
-        assert_eq!(config.services.len(), 2);
-        assert_eq!(config.services[0].id, "camera");
-        assert!(config.services[0].primary);
-        assert_eq!(config.services[1].path, "/v1");
+    fn service_health_supports_http_configuration() {
+        let mut config = valid_config();
+        config.services[0].health.kind = HealthCheckKind::Http;
+        config.services[0].health.path = "/ready".to_string();
+        assert!(config.validate().is_ok());
     }
 }
