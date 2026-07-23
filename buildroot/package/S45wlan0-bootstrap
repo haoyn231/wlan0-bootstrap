@@ -5,23 +5,9 @@ CONFIG="/persist/wlan0-bootstrap/config.toml"
 PERSIST_PREPARE="/usr/libexec/wlan0-bootstrap-persist-prepare"
 PIDFILE="/var/run/wlan0-bootstrap.pid"
 LOGFILE="/var/log/wlan0-bootstrap.log"
-IFACE="wlan0"
-IFACE_TIMEOUT_SECONDS="${IFACE_TIMEOUT_SECONDS:-30}"
 
 log_msg() {
 	echo "$1" >>"$LOGFILE"
-}
-
-wait_for_iface() {
-	count=0
-	while [ "$count" -lt "$IFACE_TIMEOUT_SECONDS" ]; do
-		[ -d "/sys/class/net/$IFACE" ] && return 0
-		sleep 1
-		count=$((count + 1))
-	done
-
-	log_msg "wlan0-bootstrap: /sys/class/net/$IFACE not found after ${IFACE_TIMEOUT_SECONDS}s"
-	return 1
 }
 
 start() {
@@ -33,12 +19,8 @@ start() {
 		return 1
 	fi
 
-	# wlan0 comes up asynchronously, so this wait must not block boot.
-	(
-		if wait_for_iface; then
-			start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- --config "$CONFIG" >>"$LOGFILE" 2>&1
-		fi
-	) &
+	# 管理页、服务发现和控制 socket 不依赖 wlan0；无线接口稍后出现时由 daemon 异步初始化。
+	start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- --config "$CONFIG" >>"$LOGFILE" 2>&1
 	echo "OK"
 }
 
@@ -65,4 +47,3 @@ case "$1" in
 		exit 1
 		;;
 esac
-
