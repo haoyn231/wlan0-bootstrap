@@ -1,8 +1,8 @@
 #!/bin/sh
 
 DAEMON="/usr/bin/wlan0-bootstrap"
-CONFIG="/persist/wlan0-bootstrap/config.toml"
-PERSIST_PREPARE="/usr/libexec/wlan0-bootstrap-persist-prepare"
+CONFIG="/userdata/wlan0-bootstrap/config.toml"
+USERDATA_PREPARE="/usr/libexec/wlan0-bootstrap-userdata-prepare"
 PIDFILE="/var/run/wlan0-bootstrap.pid"
 LOGFILE="/var/log/wlan0-bootstrap.log"
 
@@ -14,7 +14,7 @@ start() {
 	printf "Starting wlan0-bootstrap (background): "
 	mkdir -p /run/wlan0-bootstrap /var/log
 
-	if ! "$PERSIST_PREPARE" >>"$LOGFILE" 2>&1 || [ ! -s "$CONFIG" ]; then
+	if ! "$USERDATA_PREPARE" >>"$LOGFILE" 2>&1 || [ ! -s "$CONFIG" ]; then
 		echo "FAIL"
 		return 1
 	fi

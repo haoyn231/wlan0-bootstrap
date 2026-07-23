@@ -1,7 +1,8 @@
+use crate::persistence::atomic_write_private;
 use crate::structs::ConnectionRequest;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs;
 
@@ -50,7 +51,7 @@ impl NetworkStore {
         }
 
         let content = toml::to_string_pretty(networks).context("failed to serialize networks")?;
-        atomic_write(&self.path, content.as_bytes()).await
+        atomic_write_private(&self.path, content.as_bytes()).await
     }
 }
 
@@ -129,17 +130,6 @@ fn unix_timestamp() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
-}
-
-async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let temp_path = path.with_extension("tmp");
-    fs::write(&temp_path, bytes)
-        .await
-        .with_context(|| format!("failed to write {}", temp_path.display()))?;
-    fs::rename(&temp_path, path)
-        .await
-        .with_context(|| format!("failed to replace {}", path.display()))?;
-    Ok(())
 }
 
 #[cfg(test)]

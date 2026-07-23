@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-const DEFAULT_CONFIG_PATH: &str = "/persist/wlan0-bootstrap/config.toml";
+const DEFAULT_CONFIG_PATH: &str = "/userdata/wlan0-bootstrap/config.toml";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AppConfig {
@@ -623,7 +623,7 @@ mod tests {
         );
         assert_eq!(
             config.desired_state_path(),
-            PathBuf::from("/persist/wlan0-bootstrap/desired-state.json")
+            PathBuf::from("/userdata/wlan0-bootstrap/desired-state.json")
         );
     }
 

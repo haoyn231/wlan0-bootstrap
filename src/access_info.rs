@@ -1,3 +1,4 @@
+use crate::persistence::atomic_write_private;
 use crate::status::{AccessState, CandidateHealth, SCHEMA_VERSION};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -32,8 +33,8 @@ pub async fn persist_access_info(
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     let json = serde_json::to_vec_pretty(info).context("failed to serialize access info")?;
-    atomic_write(json_path, &json).await?;
-    atomic_write(text_path, render_access_text(info).as_bytes()).await?;
+    atomic_write_private(json_path, &json).await?;
+    atomic_write_private(text_path, render_access_text(info).as_bytes()).await?;
     Ok(())
 }
 
@@ -87,17 +88,6 @@ fn render_access_text(info: &PersistedAccessInfo) -> String {
         }
     }
     out
-}
-
-async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let temp_path = path.with_extension("tmp");
-    fs::write(&temp_path, bytes)
-        .await
-        .with_context(|| format!("failed to write {}", temp_path.display()))?;
-    fs::rename(&temp_path, path)
-        .await
-        .with_context(|| format!("failed to replace {}", path.display()))?;
-    Ok(())
 }
 
 #[cfg(test)]

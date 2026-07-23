@@ -361,6 +361,18 @@ impl StatusPublisher {
         self.publish("network_backend_ready").await
     }
 
+    pub async fn set_backend_initializing(&self) -> Result<()> {
+        {
+            let mut snapshot = self.snapshot.write().await;
+            snapshot.network.observed.backend = BackendObservedState {
+                available: false,
+                initializing: true,
+                error: None,
+            };
+        }
+        self.publish("network_backend_initializing").await
+    }
+
     pub async fn set_backend_error(&self, reason: ErrorReason, message: String) -> Result<()> {
         let error = StatusError { reason, message };
         {

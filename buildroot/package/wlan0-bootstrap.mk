@@ -66,9 +66,9 @@ endef
 
 define WLAN0_BOOTSTRAP_INSTALL_CONFIG
 	$(INSTALL) -D -m 0600 $(@D)/configs.toml \
-		$(TARGET_DIR)/usr/share/wlan0-bootstrap/config.toml
-	$(INSTALL) -D -m 0755 $(WLAN0_BOOTSTRAP_BUILDROOT_DIR)/wlan0-bootstrap-persist-prepare \
-		$(TARGET_DIR)/usr/libexec/wlan0-bootstrap-persist-prepare
+		$(TARGET_DIR)/usr/share/wlan0-bootstrap/defaults/config.toml
+	$(INSTALL) -D -m 0755 $(WLAN0_BOOTSTRAP_BUILDROOT_DIR)/wlan0-bootstrap-userdata-prepare \
+		$(TARGET_DIR)/usr/libexec/wlan0-bootstrap-userdata-prepare
 endef
 
 define WLAN0_BOOTSTRAP_EXCLUDE_DHCPCD_WLAN0

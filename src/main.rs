@@ -8,6 +8,7 @@ mod discovery;
 mod embed;
 mod network;
 mod networks;
+mod persistence;
 mod status;
 mod structs;
 mod traits;

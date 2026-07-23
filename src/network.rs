@@ -1,6 +1,7 @@
 use crate::backend::{ConnectedInfo, WpaCtrlBackend};
 use crate::config::AppConfig;
 use crate::networks::{KnownNetworks, NetworkStore};
+use crate::persistence::atomic_write_private;
 use crate::status::{
     unix_timestamp, ApObservedState, ApRole, ErrorReason, NetworkDesiredState, ProvisioningMode,
     ProvisioningState, StaLeaseStatus, StationState, StatusError, StatusPublisher, WifiState,
@@ -9,7 +10,7 @@ use crate::structs::{ConnectionRequest, Network};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::fs;
@@ -213,7 +214,7 @@ impl DesiredStateStore {
         };
         let bytes = serde_json::to_vec_pretty(&persisted)
             .context("failed to serialize desired network state")?;
-        atomic_write(&self.path, &bytes).await
+        atomic_write_private(&self.path, &bytes).await
     }
 }
 
@@ -241,6 +242,8 @@ struct NetworkActor {
     leases: BTreeMap<String, StaLease>,
     next_lease: u64,
     provisioning_generation: u64,
+    backend_initialization_requested: bool,
+    backend_initializing: bool,
     backend_ready: bool,
     rx: mpsc::Receiver<ActorCommand>,
     tx: mpsc::Sender<ActorCommand>,
@@ -273,6 +276,8 @@ pub fn start_network_actor(
         leases: BTreeMap::new(),
         next_lease: 1,
         provisioning_generation: 0,
+        backend_initialization_requested: false,
+        backend_initializing: false,
         backend_ready: false,
         rx,
         tx: tx.clone(),
@@ -294,10 +299,15 @@ impl NetworkActor {
         lease_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut network_tick = interval(Duration::from_secs(10));
         network_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut backend_retry_tick = interval(Duration::from_secs(
+            self.config.network_policy.observer_interval_seconds.max(1),
+        ));
+        backend_retry_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = lease_tick.tick() => self.expire_leases().await,
                 _ = network_tick.tick() => self.observe_station().await,
+                _ = backend_retry_tick.tick() => self.start_backend_initialization().await,
                 command = self.rx.recv() => {
                     let Some(command) = command else { break; };
                     if self.handle_command(command).await { break; }
@@ -310,13 +320,8 @@ impl NetworkActor {
         match command {
             ActorCommand::InitializeBackend => {
                 // main 在 Web、状态、访问观察和控制 socket 都就绪后才发送此命令。
-                // preflight 放在独立任务中，接口缺失不会阻塞 actor 的状态查询。
-                let backend = self.backend.clone();
-                let init_tx = self.tx.clone();
-                tokio::spawn(async move {
-                    let result = backend.prepare().await.map_err(|err| err.to_string());
-                    let _ = init_tx.send(ActorCommand::BackendInitialized(result)).await;
-                });
+                self.backend_initialization_requested = true;
+                self.start_backend_initialization().await;
                 false
             }
             ActorCommand::BackendInitialized(result) => {
@@ -358,7 +363,29 @@ impl NetworkActor {
         }
     }
 
+    async fn start_backend_initialization(&mut self) {
+        if !should_initialize_backend(
+            self.backend_initialization_requested,
+            self.backend_ready,
+            self.backend_initializing,
+        ) {
+            return;
+        }
+
+        self.backend_initializing = true;
+        let _ = self.status.set_backend_initializing().await;
+        // preflight 放在独立任务中，接口缺失不会阻塞 actor 的状态查询。
+        // 初次失败后由 actor 定时重试，使异步加载的 Wi-Fi 驱动可以热恢复。
+        let backend = self.backend.clone();
+        let init_tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = backend.prepare().await.map_err(|err| err.to_string());
+            let _ = init_tx.send(ActorCommand::BackendInitialized(result)).await;
+        });
+    }
+
     async fn handle_backend_initialized(&mut self, result: std::result::Result<(), String>) {
+        self.backend_initializing = false;
         match result {
             Ok(()) => {
                 self.backend_ready = true;
@@ -842,6 +869,10 @@ fn effective_sta_state(desired: bool, runtime_override: Option<bool>, lease_coun
     runtime_override.unwrap_or(desired) || lease_count > 0
 }
 
+fn should_initialize_backend(requested: bool, ready: bool, initializing: bool) -> bool {
+    requested && !ready && !initializing
+}
+
 fn remove_expired_leases(leases: &mut BTreeMap<String, StaLease>, now: u64) -> bool {
     let before = leases.len();
     leases.retain(|_, lease| lease.status.expires_at > now);
@@ -864,22 +895,6 @@ fn classify_backend_error(message: &str) -> ErrorReason {
     }
 }
 
-async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    let temp_path = path.with_extension("tmp");
-    fs::write(&temp_path, bytes)
-        .await
-        .with_context(|| format!("failed to write {}", temp_path.display()))?;
-    fs::rename(&temp_path, path)
-        .await
-        .with_context(|| format!("failed to replace {}", path.display()))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,6 +908,14 @@ mod tests {
     #[test]
     fn cidr_address_removes_prefix() {
         assert_eq!(cidr_address("192.168.5.1/24"), "192.168.5.1");
+    }
+
+    #[test]
+    fn backend_retry_waits_for_request_and_avoids_overlap() {
+        assert!(!should_initialize_backend(false, false, false));
+        assert!(should_initialize_backend(true, false, false));
+        assert!(!should_initialize_backend(true, true, false));
+        assert!(!should_initialize_backend(true, false, true));
     }
 
     #[test]
