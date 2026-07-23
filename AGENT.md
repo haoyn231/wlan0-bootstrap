@@ -60,19 +60,22 @@
 - AP、STA 和配网变更必须经过单一网络 actor；业务 AP 与配网 AP 共用资源并互斥恢复。
 - 默认开机后尝试连接已知网络；连接失败时按策略进入 Soft AP 配网。
 - Web UI 长期提供“服务入口”和“网络管理”，但未鉴权 Web API 不暴露 AP/STA 运维开关。
-- `/persist/wlan0-bootstrap/access.json`、`access.txt` 和 `-i` 表示持续更新的 v2 访问快照。
+- `/userdata/wlan0-bootstrap/access.json`、`access.txt` 和 `-i` 表示持续更新的 v2 访问快照。
 - 状态播报由本程序发布状态事件，音频、屏幕、LED 等提示由外部程序订阅并执行。
+- 持久配置和运行状态只写入 `/userdata/wlan0-bootstrap/`；rootfs 只安装
+  `/usr/share/wlan0-bootstrap/defaults/config.toml`，init 仅在配置缺失时复制。
+- 禁止通过 rootfs overlay 直接预置 `/userdata` 内容，初始化前必须确认分区已经挂载。
 
 ## 当前状态
 
 当前代码已经推进为常驻入口与独立网络控制的 v2 架构：
 
-- 支持 `/persist/wlan0-bootstrap/config.toml` 和 `--config`，生产环境配置缺失时直接失败。
+- 支持 `/userdata/wlan0-bootstrap/config.toml` 和 `--config`；Buildroot init 会从只读默认模板首次初始化，daemon 自身在配置缺失时直接失败。
 - Web、接口观察、健康检查和控制 socket 先启动，Wi-Fi backend 随后异步初始化。
 - 使用单一 actor 串行管理业务 AP、STA、配网和 STA lease。
 - 支持 AP-only、STA-only、AP+STA 和全关闭，并持久化 desired state。
-- 已知网络列表由程序维护，默认保存到 `/persist/wlan0-bootstrap/networks.toml`。
-- 业务服务候选与健康状态持续保存到 `/persist/wlan0-bootstrap/access.json` 和 `/persist/wlan0-bootstrap/access.txt`。
+- 已知网络列表由程序维护，默认保存到 `/userdata/wlan0-bootstrap/networks.toml`。
+- 业务服务候选与健康状态持续保存到 `/userdata/wlan0-bootstrap/access.json` 和 `/userdata/wlan0-bootstrap/access.txt`。
 - 不再执行全局 `killall -9`，默认检测到已有 `wpa_supplicant` 控制 socket 会报 `InterfaceBusy`。
 - 状态快照写入 `/run/wlan0-bootstrap/status.json`，事件通过 Unix socket 发布。
 - Web API 直接提供 `/api/v2/overview`、`/api/v2/access`、`/api/v2/network`、扫描和连接接口。

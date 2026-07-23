@@ -8,7 +8,7 @@
 
 - 通过 Soft AP 输入新密码后，AP 会退出。
 - 设备没有稳定表现为一次干净的 STA 连接。
-- 删除 `/data/wlan0-bootstrap/networks.toml` 后重新配网可以连上。
+- 删除 `/userdata/wlan0-bootstrap/networks.toml` 后重新配网可以连上。
 - 连上后同一个 `wlan0` 同时出现两个同网段 IPv4 地址，并且两个 IP 都对应同一个 MAC。
 
 ## 现场现象
@@ -114,7 +114,7 @@ cat /run/wlan0-bootstrap/status.json
 检查保存的已知网络：
 
 ```sh
-cat /data/wlan0-bootstrap/networks.toml
+cat /userdata/wlan0-bootstrap/networks.toml
 ```
 
 检查 `dhcpcd` 是否排除 `wlan0`：

@@ -30,8 +30,19 @@
 Buildroot init 不等待 `/sys/class/net/wlan0`。默认配置位于：
 
 ```text
-/persist/wlan0-bootstrap/config.toml
+/userdata/wlan0-bootstrap/config.toml
 ```
+
+`/userdata` 是独立持久化分区。固件只把只读默认模板安装到：
+
+```text
+/usr/share/wlan0-bootstrap/defaults/config.toml
+```
+
+init 启动前先确认 `/userdata` 已挂载；运行时配置不存在时才从默认模板复制，
+已有配置不会因 OTA 或开发烧录被覆盖。不要通过 rootfs overlay 直接向
+`/userdata` 写入文件，否则挂载后这些文件会被真实分区遮住。
+迁移、烧录和 OTA 行为详见 [`docs/USERDATA_PERSISTENCE.md`](docs/USERDATA_PERSISTENCE.md)。
 
 ## 配置
 
@@ -99,10 +110,10 @@ timeout_ms = 2000
 持久文件：
 
 ```text
-/persist/wlan0-bootstrap/networks.toml
-/persist/wlan0-bootstrap/desired-state.json
-/persist/wlan0-bootstrap/access.json
-/persist/wlan0-bootstrap/access.txt
+/userdata/wlan0-bootstrap/networks.toml
+/userdata/wlan0-bootstrap/desired-state.json
+/userdata/wlan0-bootstrap/access.json
+/userdata/wlan0-bootstrap/access.txt
 ```
 
 `status.json` 和事件流直接发布 schema v2，顶层维度为：

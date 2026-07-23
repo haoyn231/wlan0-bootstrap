@@ -82,14 +82,17 @@ file target/aarch64-unknown-linux-musl/release/wlan0-bootstrap
 主机执行：
 
 ```bash
-adb shell mkdir -p /etc/wlan0-bootstrap
-adb push ./configs.toml /etc/wlan0-bootstrap/config.toml
-adb shell sed -n '1,120p' /etc/wlan0-bootstrap/config.toml
+adb shell "awk '\$2 == \"/userdata\" { found = 1 } END { exit found ? 0 : 1 }' /proc/mounts"
+adb shell mkdir -p /userdata/wlan0-bootstrap
+adb push ./configs.toml /userdata/wlan0-bootstrap/config.toml
+adb shell chmod 0600 /userdata/wlan0-bootstrap/config.toml
+adb shell sed -n '1,120p' /userdata/wlan0-bootstrap/config.toml
 ```
 
 通过标准：
 
-- `/etc/wlan0-bootstrap/config.toml` 存在。
+- `/userdata/wlan0-bootstrap/config.toml` 存在。
+- `/userdata` 是真实持久分区的挂载点，不是 rootfs 中未挂载的空目录。
 - `[ap].password` 至少 8 位。
 - `[commands]` 中系统命令路径在设备上可找到。
 
@@ -151,14 +154,14 @@ cat /run/wlan0-bootstrap/status.json
 ```sh
 killall wlan0-bootstrap hostapd dnsmasq wpa_supplicant 2>/dev/null
 iw dev wlan0_ap del 2>/dev/null
-mv /persist/wlan0-bootstrap/networks.toml /persist/wlan0-bootstrap/networks.toml.test-backup 2>/dev/null || true
+mv /userdata/wlan0-bootstrap/networks.toml /userdata/wlan0-bootstrap/networks.toml.test-backup 2>/dev/null || true
 RUST_LOG=debug /root/wlan0-bootstrap
 ```
 
 注意：
 
-- `/etc/wlan0-bootstrap/config.toml` 存在时，Soft AP 密码以该文件为准，不再使用二进制 fallback 配置。
-- 如果 `/persist/wlan0-bootstrap/networks.toml` 里已有目标 Wi-Fi，程序可能直接进入 `Connected`，不会启动配网 AP。测试时移动到备份文件，不要直接删除凭据。
+- daemon 必须成功读取 `/userdata/wlan0-bootstrap/config.toml`，Soft AP 密码以该文件为准；配置缺失时会报错退出。
+- 如果 `/userdata/wlan0-bootstrap/networks.toml` 里已有目标 Wi-Fi，程序可能直接进入 `Connected`，不会启动配网 AP。测试时移动到备份文件，不要直接删除凭据。
 
 手机或电脑连接 Soft AP：
 
@@ -272,7 +275,7 @@ curl http://192.168.100.1/
 第一次配网成功后检查：
 
 ```sh
-cat /persist/wlan0-bootstrap/networks.toml
+cat /userdata/wlan0-bootstrap/networks.toml
 ```
 
 通过标准：
@@ -340,7 +343,7 @@ cat /run/wlan0-bootstrap/status.json
 - `ssid` 在 AP 阶段为 AP SSID，在连接阶段为目标 SSID。
 - `address` 在 AP 阶段为 Web 绑定地址，在连接成功后为设备 IP。
 - 连接成功后 `access_urls[].urls.ip` 指向 `http://<STA IP>:<业务端口><path>`。
-- `/persist/wlan0-bootstrap/access.json` 和 `/persist/wlan0-bootstrap/access.txt` 会同步更新。
+- `/userdata/wlan0-bootstrap/access.json` 和 `/userdata/wlan0-bootstrap/access.txt` 会同步更新。
 - `wlan0-bootstrap -i` 能打印业务服务 IP 主入口和 mDNS 备用入口。
 - `provisioning_ap.retained=true` 时，`remaining_seconds` 会递减。
 - 失败时 `last_error.reason` 为结构化枚举，例如 `interface_busy`、`dhcp_failed`、`ap_start_failed`。
@@ -464,7 +467,7 @@ cat /run/wlan0-bootstrap/status.json
 
 ```sh
 ls -l /usr/bin/wlan0-bootstrap
-ls -l /etc/wlan0-bootstrap/config.toml
+ls -l /userdata/wlan0-bootstrap/config.toml
 ls -l /etc/init.d/S45wlan0-bootstrap
 ```
 

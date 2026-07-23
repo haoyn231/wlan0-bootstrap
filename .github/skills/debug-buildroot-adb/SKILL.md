@@ -60,11 +60,12 @@ For the full project-level test matrix, use `docs/DEVICE_TEST_FLOW.md`. It cover
 Prefer running the daemon manually first so failures are visible in the terminal:
 
 ```sh
-mkdir -p /data/wlan0-bootstrap /run/wlan0-bootstrap
-RUST_LOG=debug /root/wlan0-bootstrap --config /etc/wlan0-bootstrap/config.toml
+awk '$2 == "/userdata" { found = 1 } END { exit found ? 0 : 1 }' /proc/mounts
+mkdir -p /userdata/wlan0-bootstrap /run/wlan0-bootstrap
+RUST_LOG=debug /root/wlan0-bootstrap --config /userdata/wlan0-bootstrap/config.toml
 ```
 
-If the installed config is unavailable, inspect fallback behavior or push a known config separately only after confirming with the user.
+If the runtime config is unavailable, inspect the init/default-template installation or push a known config separately only after confirming with the user. The daemon has no embedded config fallback.
 
 Useful checks inside `adb shell`:
 
@@ -76,8 +77,8 @@ which dnsmasq
 which ip
 which udhcpc
 cat /run/wlan0-bootstrap/status.json
-ls -la /run/wlan0-bootstrap /data/wlan0-bootstrap
-cat /data/wlan0-bootstrap/networks.toml
+ls -la /run/wlan0-bootstrap /userdata/wlan0-bootstrap
+cat /userdata/wlan0-bootstrap/networks.toml
 ```
 
 Use the project boundary: Wi-Fi, AP, DHCP, and interface operations are performed by system tools (`wpa_supplicant`, `hostapd`, `dnsmasq`, `ip`, `udhcpc`). Do not replace them with custom implementations during debugging.

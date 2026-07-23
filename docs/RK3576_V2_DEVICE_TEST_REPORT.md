@@ -19,7 +19,7 @@
 - 接口观察器通过 `getifaddrs` 只读发现配置声明的 STA、AP、以太网和 USB 地址。
 - 每个业务服务持续生成 IP、mDNS 和显式 ADB forward 候选，并分别记录健康状态、延迟、最后成功时间和错误。
 - `preferred_url` 优先匹配浏览器当前入口，再按配置的接口优先级选择健康候选。
-- `/persist/wlan0-bootstrap/access.json`、`access.txt` 和 `wlan0-bootstrap -i` 改为持续更新的 v2 快照。
+- `/userdata/wlan0-bootstrap/access.json`、`access.txt` 和 `wlan0-bootstrap -i` 改为持续更新的 v2 快照。
 
 ### AP、STA 与配网控制
 
@@ -47,25 +47,28 @@ RUSTFLAGS="-C linker=rust-lld" \
   cargo build --target=aarch64-unknown-linux-musl --release
 ```
 
-ADB 测试部署：
+ADB 系统部署：
 
 ```bash
-adb push \
-  target/aarch64-unknown-linux-musl/release/wlan0-bootstrap \
-  /root/wlan0-bootstrap-v2
-adb shell chmod 0755 /root/wlan0-bootstrap-v2
+REMOTE_BIN=/usr/bin/wlan0-bootstrap \
+INSTALL_INIT=1 \
+buildroot/deploy-adb.sh
 ```
 
-测试阶段使用现场兼容配置：
+设备运行时配置为：
 
 ```text
-/etc/wlan0-bootstrap/config.toml
+/userdata/wlan0-bootstrap/config.toml
 ```
 
-最终主机产物与设备 `/root/wlan0-bootstrap-v2` 的 SHA-256 一致：
+rootfs 只安装 `/usr/share/wlan0-bootstrap/defaults/config.toml` 作为首次启动模板。
+实机迁移时从旧 `/etc/wlan0-bootstrap/config.toml` 导入配置，并将其
+`data_dir` 修正为 `/userdata/wlan0-bootstrap`；旧 `/persist` 状态按缺失项复制，不删除源文件。
+
+最终主机产物与设备 `/usr/bin/wlan0-bootstrap` 的 SHA-256 一致：
 
 ```text
-f2d11a179de66f065ab67a63c9b4264badb6e59cc3e816e0e4a8293bf694bd47
+01708bf951846dbd61f37721de0b6984d48dccb529be73a3ec6c4beb497139c5
 ```
 
 ## 实机测试结果
@@ -74,9 +77,15 @@ f2d11a179de66f065ab67a63c9b4264badb6e59cc3e816e0e4a8293bf694bd47
 | --- | --- | --- |
 | ADB 识别 | 通过 | 单台 aarch64 RK3576 设备在线 |
 | 二进制运行 | 通过 | `--help` 和 v2 CLI 命令正常 |
+| userdata 挂载保护 | 通过 | `/dev/mmcblk0p9` 挂载到 `/userdata`；未挂载拒绝写入由脚本测试覆盖 |
+| 旧持久数据迁移 | 通过 | 导入旧 `/etc` 配置和 `/persist` 状态，desired state 与 upload token 校验和一致 |
+| 持久文件权限 | 通过 | 应用目录为 `0700`，配置、凭据、desired state 和 access 快照均为 `0600` |
+| STA 配网 | 通过 | v2 connect API 接受请求，凭据持久化，配网 AP 成功退出 |
 | 持久 Wi-Fi 自动连接 | 通过 | 扫描、关联和 DHCP 完成，未进入配网 AP |
 | STA 地址与网关 | 通过 | 获得 `192.168.110.254/23`，网关 `192.168.110.1` 可达 |
 | v2 Web/API 常驻 | 通过 | `/`、`/api/v2/overview`、`/api/v2/access` 返回 200 |
+| Wi-Fi backend 热恢复 | 通过 | 开机首次 preflight 时 `wlan0` 尚未出现，actor 重试后 backend 恢复并自动联网 |
+| 整机重启 | 通过 | init 不等待 WLAN 即启动 Web，驱动就绪后自动重连已知网络 |
 | 旧 API 移除 | 通过 | `/api/status` 返回 404 |
 | 控制 socket | 通过 | `/run/wlan0-bootstrap/control.sock` 为 `0660 root:root` |
 | AP+STA 并发 | 通过 | `wlan0_ap` 运行配网 AP 时，`wlan0` 保持 STA 关联 |
@@ -84,7 +93,7 @@ f2d11a179de66f065ab67a63c9b4264badb6e59cc3e816e0e4a8293bf694bd47
 | 停止配网恢复 | 通过 | AP 清理后 phase 恢复为 `Connected`，STA 保持连接 |
 | 多 STA lease | 通过 | 一个显式释放后另一个仍有效，最后一个过期后自动清理 |
 | 持久 desired state | 通过 | lease 清理后 STA 仍按持久配置保持启用 |
-| 服务健康检查 | 通过 | 已监听服务在 USB、STA 地址均为 healthy；未监听端口为 unhealthy |
+| 服务健康检查 | 符合预期 | 当前设备未监听 `1080`，`8000/health` 返回 404，候选正确标为 unhealthy |
 | mDNS 地址热更新 | 通过 | USB、STA 和临时 AP 地址变化时持续更新地址集合 |
 | mDNS 自身冲突 | 通过 | 地址热更新不再把本进程旧地址误判为同名主机 |
 | 控制与 Web 响应 | 通过 | 稳态下本地 CLI 和 ADB forward Web 请求均快速返回 |
@@ -110,6 +119,18 @@ f2d11a179de66f065ab67a63c9b4264badb6e59cc3e816e0e4a8293bf694bd47
 
 现场局域网存在另一台设备使用相同 mDNS 服务实例名时，库仍可能将服务实例改名为 `(2)`；这是正常的外部冲突处理，不是本进程 hostname 自冲突。
 
+### 新建持久文件继承宽松 umask
+
+Buildroot 环境的 daemon 新建 `networks.toml`、`desired-state.json` 和
+`access.*` 时曾出现 `0666` 权限。修复后持久写入统一经过私有原子写入器，
+每次替换文件后都强制为 `0600`。
+
+### WLAN 异步加载后 backend 不会自恢复
+
+Buildroot init 不再等待 `wlan0` 后，daemon 可能在驱动创建接口前完成首次 preflight。
+旧实现会一直保持 `interface_missing`。修复后 actor 按接口观察周期串行触发 backend 初始化重试，
+避免重叠 preflight；Web、状态和控制 socket 在此期间保持可用。
+
 ## 自动化验证
 
 以下命令全部通过：
@@ -123,34 +144,23 @@ RUSTFLAGS="-C linker=rust-lld" \
   cargo build --target=aarch64-unknown-linux-musl --release
 ```
 
-单元测试共 41 个，覆盖 v2 状态归并、接口分类、URL 构造、健康状态、请求入口优先选路、lease 生命周期和配网 AP/STA 状态隔离。
+单元测试共 43 个，额外覆盖私有持久文件权限和 backend 初始化重试边界。
 
 ## 当前设备状态与回滚
 
-测试版当前部署为：
+测试版当前已按生产路径部署：
 
 ```text
-/root/wlan0-bootstrap-v2
-/root/wlan0-bootstrap-v2.log
-/run/wlan0-bootstrap-v2.pid
+/usr/bin/wlan0-bootstrap
+/etc/init.d/S45wlan0-bootstrap
+/usr/libexec/wlan0-bootstrap-userdata-prepare
+/usr/share/wlan0-bootstrap/defaults/config.toml
+/userdata/wlan0-bootstrap/
 ```
 
-系统原有 `/usr/bin/wlan0-bootstrap` 和 init 脚本未被覆盖。正式安装前应将最终二进制、配置和 Buildroot init 脚本一起部署并执行重启回归。
-
-设备上保留了测试前备份：
-
-```text
-/root/wlan0-bootstrap-config.before-v2.toml
-/root/S45wlan0-bootstrap.before-v2
-```
-
-停止后台测试版：
-
-```sh
-kill "$(cat /run/wlan0-bootstrap-v2.pid)"
-```
-
-停止后还应检查并清理由该测试进程启动的 `wpa_supplicant`，再恢复旧 init 服务，避免两个 owner 同时管理 `wlan0`。
+旧 `/persist/wlan0-bootstrap/` 源文件未被删除，可用于对比迁移结果；新 daemon 已只更新
+`/userdata/wlan0-bootstrap/`。如需回滚二进制和 init，应从对应旧固件或 Git 版本重新安装，
+不要删除 userdata 中已迁移的配置与凭据。
 
 ## 后续设备回归
 
@@ -163,4 +173,4 @@ kill "$(cat /run/wlan0-bootstrap-v2.pid)"
 5. 真实手机关联 Soft AP 并完成浏览器配网。
 6. ADB forward 建立、断开和重新建立。
 7. 业务服务停止、恢复和仅绑定部分地址时的候选降级。
-8. Buildroot 正式安装、开机启动、停止和设备重启回归。
+8. Buildroot 整体固件重新构建后，再执行一次 `rkflash.sh dev` 保留 userdata 的回归。

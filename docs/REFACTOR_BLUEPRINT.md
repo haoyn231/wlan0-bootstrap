@@ -131,7 +131,7 @@ AP/STA 运维开关不进入未鉴权 Web API，只通过 `/run/wlan0-bootstrap/
 ## 7. 持久化与兼容
 
 - 旧 `networks.toml` 和 upload token 保持兼容。
-- 新增 `/persist/wlan0-bootstrap/desired-state.json`，首次启动自动创建。
+- 新增 `/userdata/wlan0-bootstrap/desired-state.json`，首次启动自动创建。
 - 新配置字段全部有 serde 默认值；旧现场配置无需强制重写。
 - Wi‑Fi 凭据继续沿用当前明文 passphrase 或历史 raw PSK 格式，不在本次重构中静默迁移。
 - rootfs 可只读；运行态写 `/run`，持久状态写配置的 `data_dir`。

@@ -63,7 +63,7 @@ STA connection succeeded with provisioning AP retained
 如果看到 `hostapd started: interface=wlan0` 或 `switching from provisioning AP to STA connection`，说明当前运行没有进入 AP+STA 保留路径。优先检查：
 
 - 运行的是否是最新 `/root/wlan0-bootstrap`。
-- `/etc/wlan0-bootstrap/config.toml` 是否存在；不存在时会使用二进制 fallback 配置。
+- `/userdata/wlan0-bootstrap/config.toml` 是否存在；Buildroot init 会在首次启动时从 rootfs 默认模板初始化，二进制自身不提供 fallback。
 - 配置里是否有 `ap_name = "wlan0_ap"`、`concurrent_ap_sta_enabled = true` 和 `iw = "iw"`。
 - 设备上 `which iw` 是否可用。
 
@@ -81,7 +81,7 @@ STA connection succeeded with provisioning AP retained
 连接成功的 Wi-Fi 会保存到：
 
 ```text
-/data/wlan0-bootstrap/networks.toml
+/userdata/wlan0-bootstrap/networks.toml
 ```
 
 示例：
@@ -96,15 +96,15 @@ last_connected_at = 1770000000
 disabled = false
 ```
 
-注意：当前阶段 `psk` 字段保存的是用户提交的密码字符串，或者历史数据里的 64 位 raw PSK。项目没有内置密码加密，也没有调用额外 PSK 派生工具。生产部署时要确保 `/data/wlan0-bootstrap` 的权限符合产品安全要求。
+注意：当前阶段 `psk` 字段保存的是用户提交的密码字符串，或者历史数据里的 64 位 raw PSK。项目没有内置密码加密，也没有调用额外 PSK 派生工具。生产部署时要确保 `/userdata/wlan0-bootstrap` 的权限符合产品安全要求。
 
 ### 2.5 业务服务访问入口持久化
 
 首次配网成功后，Web UI 会展示业务服务访问入口。但后续开机如果设备直接连上已知 Wi-Fi，就不会再进入配网 Web UI。为了解决 terminal 场景下的入口查询问题，程序会在每次成功联网后写入：
 
 ```text
-/data/wlan0-bootstrap/access.json
-/data/wlan0-bootstrap/access.txt
+/userdata/wlan0-bootstrap/access.json
+/userdata/wlan0-bootstrap/access.txt
 ```
 
 `access.json` 保留结构化数据，包含 SSID、STA IP、mDNS hostname 和 `access_urls`。`access.txt` 是面向人的文本输出，可以通过二进制自己的 `-i` 命令直接打印：
@@ -113,7 +113,7 @@ disabled = false
 wlan0-bootstrap -i
 ```
 
-如果业务服务配置里包含带 token 的 query，例如 `token={device_token}`，持久化入口中也会包含替换后的 URL。生产部署时要按产品安全要求限制 `/data/wlan0-bootstrap` 的读取权限。
+如果业务服务配置里包含带 token 的 query，例如 `token={device_token}`，持久化入口中也会包含替换后的 URL。生产部署时要按产品安全要求限制 `/userdata/wlan0-bootstrap` 的读取权限。
 
 ### 2.6 状态快照和事件流
 
@@ -184,7 +184,7 @@ mDNS 发布失败不会影响 Wi-Fi 主连接，但错误会记录到 `status.js
 默认运行时配置路径：
 
 ```text
-/etc/wlan0-bootstrap/config.toml
+/userdata/wlan0-bootstrap/config.toml
 ```
 
 也可以启动时显式指定：
@@ -193,7 +193,9 @@ mDNS 发布失败不会影响 Wi-Fi 主连接，但错误会记录到 `status.js
 wlan0-bootstrap --config /path/to/config.toml
 ```
 
-如果默认配置不存在，程序会使用编译进二进制的 fallback 配置，也就是仓库根目录的 `configs.toml`。产品部署不要依赖 fallback，应安装 `/etc/wlan0-bootstrap/config.toml`。
+Buildroot 把仓库根目录的 `configs.toml` 安装为
+`/usr/share/wlan0-bootstrap/defaults/config.toml`。init 确认 `/userdata`
+已挂载后，仅在运行时配置缺失时复制该模板。daemon 直接启动时如果配置缺失会报错退出。
 
 默认运行配置位于项目根目录；SDK package 会把它安装到目标系统：
 
@@ -209,7 +211,7 @@ name = "wlan0"
 ap_name = "wlan0_ap"
 
 [paths]
-data_dir = "/data/wlan0-bootstrap"
+data_dir = "/userdata/wlan0-bootstrap"
 run_dir = "/run/wlan0-bootstrap"
 wpa_config = "/run/wlan0-bootstrap/wpa_supplicant.conf"
 wpa_ctrl = "/run/wpa_supplicant"
@@ -330,7 +332,7 @@ buildroot/package/rockchip/wlan0-bootstrap/
 
 ```text
 /usr/bin/wlan0-bootstrap
-/etc/wlan0-bootstrap/config.toml
+/userdata/wlan0-bootstrap/config.toml
 /etc/init.d/S45wlan0-bootstrap
 ```
 
@@ -353,13 +355,13 @@ buildroot/package/rockchip/wlan0-bootstrap/
 在设备上准备好配置后执行：
 
 ```sh
-RUST_LOG=debug /usr/bin/wlan0-bootstrap --config /etc/wlan0-bootstrap/config.toml
+RUST_LOG=debug /usr/bin/wlan0-bootstrap --config /userdata/wlan0-bootstrap/config.toml
 ```
 
 如果是临时调试二进制，也可以放在 `/root/`：
 
 ```sh
-RUST_LOG=debug /root/wlan0-bootstrap --config /etc/wlan0-bootstrap/config.toml
+RUST_LOG=debug /root/wlan0-bootstrap --config /userdata/wlan0-bootstrap/config.toml
 ```
 
 运行前建议确认：
@@ -535,10 +537,10 @@ GET /api/backend_kind
 ### 5.1 常看文件
 
 ```text
-/etc/wlan0-bootstrap/config.toml
-/data/wlan0-bootstrap/networks.toml
-/data/wlan0-bootstrap/access.json
-/data/wlan0-bootstrap/access.txt
+/userdata/wlan0-bootstrap/config.toml
+/userdata/wlan0-bootstrap/networks.toml
+/userdata/wlan0-bootstrap/access.json
+/userdata/wlan0-bootstrap/access.txt
 /run/wlan0-bootstrap/status.json
 /run/wlan0-bootstrap/events.sock
 /run/wlan0-bootstrap/wpa_supplicant.conf
@@ -557,7 +559,7 @@ cat /run/wlan0-bootstrap/status.json
 查看已知网络：
 
 ```sh
-cat /data/wlan0-bootstrap/networks.toml
+cat /userdata/wlan0-bootstrap/networks.toml
 ```
 
 查看业务服务访问方式：

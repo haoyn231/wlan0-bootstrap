@@ -86,13 +86,22 @@ Runtime:
 Persistent:
 
 ```text
-/persist/wlan0-bootstrap/config.toml
-/persist/wlan0-bootstrap/networks.toml
-/persist/wlan0-bootstrap/desired-state.json
-/persist/wlan0-bootstrap/access.json
-/persist/wlan0-bootstrap/access.txt
-/persist/wlan0-bootstrap/upload-token
+/userdata/wlan0-bootstrap/config.toml
+/userdata/wlan0-bootstrap/networks.toml
+/userdata/wlan0-bootstrap/desired-state.json
+/userdata/wlan0-bootstrap/access.json
+/userdata/wlan0-bootstrap/access.txt
+/userdata/wlan0-bootstrap/upload-token
 ```
+
+rootfs 只安装只读默认模板：
+
+```text
+/usr/share/wlan0-bootstrap/defaults/config.toml
+```
+
+启动脚本必须确认 `/userdata` 已挂载，并且只在运行时配置不存在时复制模板。
+不要通过 rootfs overlay 直接向 `/userdata` 预置文件。
 
 `status.json` and events use schema version 2 with independent `network`, `provisioning`, and `access` dimensions. A network error must not clear access candidates.
 
