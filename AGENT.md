@@ -47,7 +47,7 @@
 
 ## 边界决策
 
-本项目不是完整 NetworkManager 替代品，而是面向当前 Buildroot AIoT 设备的轻量 Wi-Fi bootstrap 守护进程。
+本项目不是完整 NetworkManager 替代品，而是面向当前 Buildroot AIoT 设备的常驻服务入口和轻量 Wi-Fi 控制守护进程。
 
 这个仓库是当前设备的特化实现。设计之初按单接口流程推进，但现场测试确认目标设备支持 `wlan0_ap + wlan0` AP/STA 并发，因此当前实现和文档都应以“优先 AP+STA 并发，失败后回退到单接口流程”为准。
 
@@ -56,23 +56,26 @@
 - 只管理一个 Wi-Fi 接口，默认是 `wlan0`。
 - 优先使用 `wlan0_ap + wlan0` 做 AP+STA 并发；虚拟 AP 创建、hostapd 启动或并发连接失败时回退到 `wlan0` 单接口流程。
 - 不设计双网卡、多网卡或多后端抽象。
-- 开机自启后先尝试连接已知网络。
-- 扫描不到已知网络，或已知网络全部连接失败，才进入 Soft AP 配网。
-- Web UI 只服务于配网流程，不做长期管理后台。
-- 首次配网后的成功页不是长期入口；业务服务访问方式必须持久化到 `/persist/wlan0-bootstrap/access.json` 和 `/persist/wlan0-bootstrap/access.txt`，供 `wlan0-bootstrap -i` 在 terminal 中打印。
+- Web、服务健康检查和访问入口不依赖 `wlan0` 或 STA 联网；Wi-Fi backend 失败只能令网络功能降级。
+- AP、STA 和配网变更必须经过单一网络 actor；业务 AP 与配网 AP 共用资源并互斥恢复。
+- 默认开机后尝试连接已知网络；连接失败时按策略进入 Soft AP 配网。
+- Web UI 长期提供“服务入口”和“网络管理”，但未鉴权 Web API 不暴露 AP/STA 运维开关。
+- `/persist/wlan0-bootstrap/access.json`、`access.txt` 和 `-i` 表示持续更新的 v2 访问快照。
 - 状态播报由本程序发布状态事件，音频、屏幕、LED 等提示由外部程序订阅并执行。
 
 ## 当前状态
 
-当前代码已经从早期 Soft AP 配网原型推进到可在目标设备上验证的 AP/STA 并发优先 bootstrap 守护进程：
+当前代码已经推进为常驻入口与独立网络控制的 v2 架构：
 
 - 支持 `/persist/wlan0-bootstrap/config.toml` 和 `--config`，生产环境配置缺失时直接失败。
-- 启动后会加载已知 Wi-Fi 列表，先扫描并尝试连接已知网络，失败后进入 Soft AP 配网。
+- Web、接口观察、健康检查和控制 socket 先启动，Wi-Fi backend 随后异步初始化。
+- 使用单一 actor 串行管理业务 AP、STA、配网和 STA lease。
+- 支持 AP-only、STA-only、AP+STA 和全关闭，并持久化 desired state。
 - 已知网络列表由程序维护，默认保存到 `/persist/wlan0-bootstrap/networks.toml`。
-- 最近一次成功联网后的业务服务入口保存到 `/persist/wlan0-bootstrap/access.json` 和 `/persist/wlan0-bootstrap/access.txt`。
+- 业务服务候选与健康状态持续保存到 `/persist/wlan0-bootstrap/access.json` 和 `/persist/wlan0-bootstrap/access.txt`。
 - 不再执行全局 `killall -9`，默认检测到已有 `wpa_supplicant` 控制 socket 会报 `InterfaceBusy`。
 - 状态快照写入 `/run/wlan0-bootstrap/status.json`，事件通过 Unix socket 发布。
-- Web API 已提供 `/api/scan`、`/api/status`、`/api/connect`，真实连接结果通过状态轮询表达。
+- Web API 直接提供 `/api/v2/overview`、`/api/v2/access`、`/api/v2/network`、扫描和连接接口。
 - 当前阶段不调用额外 PSK 派生工具，连接和自动重连都通过 `wpa-ctrl` 操作 `wpa_supplicant`。
 - Buildroot package、默认配置和 init 脚本已经存在。
 
@@ -81,17 +84,16 @@
 - 状态机仍是枚举加分散调用，不是集中式状态转移表。
 - `ownership.force_takeover=true` 只允许移除已有控制 socket 并启动本程序的 `wpa_supplicant`，仍不应作为默认部署策略。
 - 已知网络当前保存用户提交的密码字符串；这是为了保持系统工具调用边界，后续如需增强安全性再单独设计 PSK 派生或加密存储。
-- Web UI 仍是配网页，不是长期管理后台；后续自动联网后的入口查询应通过 `wlan0-bootstrap -i` 或状态文件完成。
-- 缺少真实 Buildroot 设备端到端验证和自动化测试覆盖。
+- 主机侧 v2 状态、访问选路、控制协议已有自动化覆盖；真实 Buildroot 设备端到端回归仍是交付前必做项。
 
 ## 后续优先级
 
 优先级从高到低：
 
-1. 在真实 Buildroot 设备上验证 STA 自动连接、Soft AP 配网、失败回退、重连和 init 脚本。
-2. 明确 AP+STA 并发优先、单接口回退的状态机，减少状态转换散落在不同异步函数中的问题。
-3. 加强进程归属检测，区分 stale socket、外部 `wpa_supplicant` 和本程序启动的子进程。
-4. 补充状态发布、Web API 和设备端失败路径测试。
-5. 根据设备验证结果调整 Web UI 扫描刷新策略和配网空闲超时。
+1. 在真实 Buildroot 设备上验证 AP-only、STA-only、AP+STA、全关闭和业务 AP 保护。
+2. 验证配网 AP 并发路径、单接口时分回退以及结束后的业务 AP 恢复。
+3. 验证以太网、USB RNDIS、ADB forward、mDNS、接口热插拔和服务健康切换。
+4. 加强进程归属检测，区分 stale socket、外部 `wpa_supplicant` 和本程序启动的子进程。
+5. 根据设备结果调整健康检查、扫描和重连间隔。
 
 任何重构都应该小步推进，并优先保证可在真实 Buildroot 设备上验证。

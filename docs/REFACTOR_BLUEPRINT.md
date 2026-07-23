@@ -1,422 +1,169 @@
-# wlan0 bootstrap 重构蓝图
+# wlan0 bootstrap：常驻服务入口与独立网络控制蓝图
 
-## 1. 项目命名
+## 1. 项目定位
 
-项目新名称：**wlan0 bootstrap**
+`wlan0-bootstrap` 同时提供两个一等功能域：
 
-建议命名约定：
+1. 常驻的服务发现、健康检查和访问入口。
+2. 可独立控制的业务 AP、STA 和配网功能。
 
-- 显示名称：`wlan0 bootstrap`
-- Rust crate/package 名称：`wlan0-bootstrap`
-- 二进制名称：`wlan0-bootstrap`
-- 仓库目录：`wlan0-bootstrap`
+程序仍只管理一个物理 Wi‑Fi 接口，默认是 `wlan0`，不是通用 NetworkManager。以太网和 USB 网络由系统管理，本程序只观察地址，不启动 DHCP、不修改路由。
 
-这个名字表达两个核心约束：
+Web 管理入口不依赖 Wi‑Fi 存在或 STA 已联网。无线工具、接口、驱动或 owner 异常只令 `network.observed.backend` 降级，不得导致 Web、状态发布、服务健康检查或本地控制面退出。
 
-- `wlan0`：面向一个主 Wi-Fi 接口，而不是通用网络管理器。
-- `bootstrap`：负责设备联网启动阶段和失败恢复阶段，而不是替代完整 NetworkManager。
+## 2. 状态与运行架构
 
-## 2. 项目定位
+所有 AP/STA 变更通过单一网络命令 actor 串行执行。后端内部可以继续持有自己启动的子进程句柄，但不得再从 Web、主循环和 CLI 分散触发状态转换。
 
-`wlan0 bootstrap` 是一个面向 Buildroot AIoT 设备的轻量 Wi-Fi bootstrap 守护进程。
+v2 状态分为四个独立维度：
 
-它负责：
+- `NetworkDesiredState`：业务 AP、STA 的持久目标状态。
+- `NetworkObservedState`：backend、接口、关联、地址、AP profile、lease 和错误。
+- `ProvisioningState`：配网会话、generation、操作占用和并发/时分模式。
+- `AccessState`：服务健康、候选链路、mDNS 和首选 URL。
 
-- 开机自启后接管单个 Wi-Fi 接口。
-- 扫描附近 Wi-Fi。
-- 自动连接已经保存过的 Wi-Fi。
-- 在无法连接已知 Wi-Fi 时进入 Soft AP 配网模式。
-- 通过本地 Web UI 接收新的 Wi-Fi 凭据。
-- 连接成功后保存该 Wi-Fi 到已知网络列表。
-- 对外发布状态事件，供音频、屏幕、LED 等外部程序展示。
+启动顺序固定为：
 
-它不负责：
+1. 加载配置和持久状态。
+2. 启动状态快照与事件流。
+3. 启动 Web、接口/服务观察器和控制 socket。
+4. 异步初始化 Wi‑Fi backend。
+5. backend 成功后协调 desired state；失败时仅发布降级状态。
 
-- 管理以太网、蜂窝、VPN、蓝牙或多网卡。
-- 作为完整 NetworkManager 替代品。
-- 通用 AP+STA 并发抽象；当前仓库只针对已验证的 `wlan0_ap + wlan0` 设备路径。
-- 云配网。
-- 长期复杂网络策略。
-- 直接控制音频、屏幕或 LED 硬件。
+`/run/wlan0-bootstrap/status.json` 和 `events.sock` 使用 schema v2。网络状态变化不得清空访问候选。
 
-## 3. 核心硬件假设
+## 3. AP、STA 与配网策略
 
-目标设备是运行 Buildroot 的 AIoT 设备，通常具备以下特征：
+`[ap]` 保留为配网 AP profile，`[business_ap]` 为独立业务 AP profile，`[network_policy]` 定义默认 desired state、回退和 lease 上限。
 
-- 只有一个 Wi-Fi 射频，但当前目标设备已验证支持 `wlan0_ap + wlan0` AP/STA 并发。
-- 虚拟 AP 或并发连接仍可能因驱动、固件或系统工具失败，因此必须保留单接口回退。
-- 用户界面有限，甚至没有屏幕。
-- rootfs 可能是只读的。
-- 持久化分区可能是 `/data`、overlay 或产品自定义路径。
-- 用户希望设备开机后自动联网，失败时才进入配网。
+支持的组合：
 
-因此本项目必须选择唯一产品流程：
+- AP-only
+- STA-only
+- AP+STA
+- AP/STA 全关闭
 
-> 先 STA 扫描，再决定连接已知网络或进入 Soft AP 配网。
+默认保持旧业务行为：持久启用 STA、关闭业务 AP、已知网络连接失败时进入配网。
 
-进入 Soft AP 配网后，优先使用 `wlan0_ap` 保留配网 AP，同时用 `wlan0` 连接目标 Wi-Fi；失败时回退到关闭 AP 后切回 STA。不要为双网卡或多 backend 预留抽象。当前 AP+STA 支持是目标设备特化能力，不是通用网络管理框架。
+业务 AP 与配网 AP 共用 AP 运行资源，不能同时运行：
 
-## 4. 唯一运行流程
+- 进入配网前停止业务 AP，但保留其 desired state。
+- 配网成功或显式结束后恢复此前业务 AP。
+- 业务 AP 运行时启用 STA，若 AP+STA 并发失败，只返回明确错误，不得自动关闭业务 AP。
 
-启动后的完整流程如下：
+配网 AP 优先使用 `wlan0_ap + wlan0` 并发；只有 `[network_policy].allow_provisioning_tdm_fallback=true` 时，才允许显式回退到单接口时分流程。连接失败后恢复配网 AP；连接成功后停止配网 AP并恢复业务 AP。
 
-1. 加载运行时配置。
-2. 加载已知 Wi-Fi 列表。
-3. 执行 preflight 检查：
-   - 权限
-   - 接口存在
-   - 必要命令存在
-   - 数据目录可写
-   - 控制 socket 目录可用
-4. 启动或连接本程序管理的 `wpa_supplicant`。
-5. 将 `wlan0` 置于 STA 扫描状态。
-6. 扫描附近 Wi-Fi。
-7. 将扫描结果和已知 Wi-Fi 列表匹配。
-8. 如果存在可用已知网络：
-   - 按优先级、最近成功时间、信号强度排序。
-   - 依次尝试连接。
-   - 成功后运行 DHCP。
-   - 进入 `Connected` 状态并持续监控。
-9. 如果没有可用已知网络，或全部连接失败：
-   - 停止 STA 连接尝试。
-   - 启动 Soft AP。
-   - 启动本地 DHCP/DNS。
-   - 启动 Web 配网页面。
-10. 用户提交新 Wi-Fi 后：
-    - 停止 Web/AP/DHCP。
-    - 尝试连接新 Wi-Fi。
-    - 成功后保存到已知列表并进入 `Connected`。
-    - 失败后恢复 Soft AP，并在 UI 中显示失败原因。
+Web 提交 Wi‑Fi 成功后：
 
-## 5. 运行时配置
+- 更新 `networks.toml`。
+- 持久设置 `desired.sta_enabled=true`。
+- 停止配网会话并协调业务 AP 恢复。
 
-配置文件不应编译进二进制。建议默认路径：
+## 4. STA lease
 
-```text
-/etc/wlan0-bootstrap/config.toml
-```
+临时联网不修改持久 STA 目标，而是申请带用途和 TTL 的 lease：
 
-命令行应支持：
+- 请求返回唯一 `lease_id`、用途和到期时间。
+- TTL 不超过 `[network_policy].lease_max_ttl_seconds`。
+- 多个 lease 可并存。
+- 最后一个 lease 释放或过期后恢复持久 desired state。
+- 调用方异常退出时由 TTL 自动回收。
+- 持久 STA 已启用时，lease 不改变最终状态。
+
+## 5. 常驻访问入口
+
+接口观察器使用 `getifaddrs`，只读取配置声明的：
+
+- STA：`[interface].name`
+- AP：`[interface].ap_name` 或单接口回退后的物理接口
+- 有线：`[interface].ethernet[]`
+- USB：`[interface].usb[]`
+
+每个 `[[services]]` 生成业务 AP、配网 AP、STA、有线、USB、mDNS，以及可选 ADB forward 候选。
+
+健康检查支持：
+
+- TCP connect。
+- HTTP method/path 和成功状态范围。
+- 每服务检查间隔和超时，默认 10 秒和 2 秒。
+
+设备端分别验证本地服务和每个本地 IP 候选。mDNS 与 ADB 是客户端相关链路：只证明设备本地服务健康，并明确保留客户端解析、LAN 可达性或 `adb forward` 尚未由设备端验证的边界。
+
+每个服务输出：
+
+- `preferred_url`：UI 展示的单一主链接。
+- `candidates`：完整诊断与降级列表。
+- 聚合健康状态。
+
+选路规则：
+
+1. 当前浏览器访问管理页使用的 host 所对应的健康候选。
+2. `[network_policy].interface_priority` 中优先的健康 IP 候选。
+3. 其他健康 IP 候选。
+4. mDNS 候选。
+5. 其他客户端相关候选。
+
+只有服务显式配置 `adb_forward_port` 时才生成 ADB URL。设备验证本地业务端口，部署或测试脚本负责建立 host forward。
+
+mDNS 生命周期归属访问观察器：任一符合配置的 LAN 地址变化时重新发布，不再跟随 STA `Connected` 枚举。
+
+`access.json`、`access.txt` 和 `-i` 都是持续更新的 v2 快照。
+
+## 6. 公共接口
+
+Web API 直接发布 v2，不保留旧接口：
+
+- `GET /api/v2/overview`
+- `GET /api/v2/access`
+- `GET /api/v2/network`
+- `GET|POST /api/v2/network/scan`
+- `POST /api/v2/network/connect`
+
+Web 页面包含两个标签：
+
+- “服务入口”：默认页，展示服务健康和主链接。
+- “网络管理”：展示 desired/observed、配网会话、扫描和 Wi‑Fi 配置。
+
+AP/STA 运维开关不进入未鉴权 Web API，只通过 `/run/wlan0-bootstrap/control.sock` 和 CLI 提供。
+
+控制协议为 schema v2 NDJSON。socket 权限为 `0660`，group 由 `[control].group` 指定。CLI 支持网络状态、业务/配网 AP 启停、STA 持久或临时启停、lease 申请/续期/释放和配网会话控制。
+
+## 7. 持久化与兼容
+
+- 旧 `networks.toml` 和 upload token 保持兼容。
+- 新增 `/persist/wlan0-bootstrap/desired-state.json`，首次启动自动创建。
+- 新配置字段全部有 serde 默认值；旧现场配置无需强制重写。
+- Wi‑Fi 凭据继续沿用当前明文 passphrase 或历史 raw PSK 格式，不在本次重构中静默迁移。
+- rootfs 可只读；运行态写 `/run`，持久状态写配置的 `data_dir`。
+
+## 8. 验证要求
+
+主机自动化至少覆盖：
+
+- v2 schema 和状态维度独立性。
+- AP profile 互斥与恢复决策。
+- 业务 AP 并发失败保护。
+- 多 lease、续期、释放和到期。
+- 接口分类、IPv4/IPv6 URL、token 替换。
+- TCP/HTTP 健康结果和请求 host 优先选路。
+- 无 WLAN/backend 初始化失败时管理页和 v2 API 常驻。
+- 控制 socket NDJSON 版本和 `0660` 权限。
+
+真实设备至少覆盖：
+
+- AP-only、STA-only、AP+STA、全关闭。
+- 业务 AP 保护。
+- 配网并发与单接口时分回退。
+- 以太网、USB RNDIS、ADB forward 和 mDNS。
+- 接口热插拔。
+- 业务服务停止、恢复和仅绑定部分地址时的入口切换。
+
+交付前运行：
 
 ```bash
-wlan0-bootstrap --config /path/to/config.toml
+cargo fmt --check
+cargo check
+cargo clippy -- -D warnings
+cargo test
+RUSTFLAGS="-C linker=rust-lld" cargo build --target=aarch64-unknown-linux-musl --release
 ```
-
-编译期配置只能作为 fallback 默认值，不应作为产品部署配置。
-
-配置建议包括：
-
-```toml
-[interface]
-name = "wlan0"
-
-[paths]
-data_dir = "/data/wlan0-bootstrap"
-run_dir = "/run/wlan0-bootstrap"
-wpa_config = "/run/wlan0-bootstrap/wpa_supplicant.conf"
-wpa_ctrl = "/run/wpa_supplicant"
-hostapd_config = "/run/wlan0-bootstrap/hostapd.conf"
-
-[ap]
-ssid_prefix = "wlan0-bootstrap"
-password = "change-me"
-gateway_cidr = "192.168.4.1/24"
-bind_addr = "192.168.4.1:80"
-dhcp_range = "192.168.4.100,192.168.4.200,12h"
-channel = 6
-
-[timeouts]
-scan_seconds = 10
-connect_seconds = 30
-dhcp_seconds = 20
-provisioning_idle_seconds = 600
-
-[commands]
-wpa_supplicant = "wpa_supplicant"
-hostapd = "hostapd"
-dnsmasq = "dnsmasq"
-ip = "ip"
-udhcpc = "udhcpc"
-```
-
-后续可以增加配置项，但不要为未支持的模式预留过度抽象。
-
-## 6. 已知网络列表
-
-程序应该自己维护已知 Wi-Fi 列表，而不是把 `wpa_supplicant.conf` 当作唯一数据库。
-
-建议默认路径：
-
-```text
-/data/wlan0-bootstrap/networks.toml
-```
-
-路径必须可配置，因为 Buildroot 设备的持久化分区不统一。
-
-建议结构：
-
-```toml
-[[networks]]
-ssid = "HomeWiFi"
-security = "wpa-psk"
-psk = "64-char-derived-psk"
-priority = 10
-last_connected_at = 1710000000
-disabled = false
-```
-
-设计原则：
-
-- 只有连接成功后才写入或更新列表。
-- 同 SSID 更新已有记录，不无限追加。
-- 文件写入必须原子化。
-- 避免保存明文密码；WPA-PSK 网络优先保存派生后的 64 位 PSK。
-- 支持删除、禁用、更新网络，但这可以后续实现。
-- 连接选择应综合优先级、最近成功时间和扫描信号强度。
-
-## 7. 进程所有权
-
-一旦部署到设备上，`wlan0 bootstrap` 应该是 `wlan0` 的 owner。
-
-这意味着：
-
-- 不应同时运行 connman、NetworkManager 或其他脚本管理同一个接口。
-- 程序可以启动并管理自己的 `wpa_supplicant`。
-- 程序可以启动并管理自己的 `hostapd` 和 `dnsmasq`。
-- 程序只能停止自己启动的进程。
-- 不应默认执行全局 `killall -9`。
-
-如果产品确实需要强制接管接口，必须通过显式配置开启，例如：
-
-```toml
-[ownership]
-force_takeover = false
-```
-
-默认行为应该是检测到冲突后报错并发布状态事件。
-
-## 8. 状态机
-
-需要把当前隐式流程重构为显式状态机。
-
-建议状态：
-
-```rust
-enum WifiState {
-    Booting,
-    Preflight,
-    Scanning,
-    ConnectingKnown,
-    Connected,
-    Reconnecting,
-    ProvisioningApStarting,
-    ProvisioningApRunning,
-    ProvisioningConnecting,
-    Failed,
-    ShuttingDown,
-}
-```
-
-状态机原则：
-
-- 所有状态转换必须显式。
-- 每次状态变化都更新状态快照。
-- 每次状态变化都发布事件。
-- 同一时间只能有一个连接尝试。
-- 连接失败必须记录结构化原因。
-- UI、日志和外部提示都基于同一份状态。
-
-## 9. Web UI 和 API
-
-Web UI 只在配网模式中启动。
-
-建议 API：
-
-- `GET /api/scan`
-  - 返回进入 AP 前的扫描结果。
-- `GET /api/status`
-  - 返回当前状态、正在连接的 SSID、失败原因等。
-- `POST /api/connect`
-  - 提交新 Wi-Fi 凭据。
-
-`/api/connect` 可以继续快速返回“请求已接收”，但 UI 必须通过 `/api/status` 展示真实连接结果。
-
-连接失败后必须恢复 Soft AP，并让用户看到具体失败原因。
-
-## 10. 状态播报设计
-
-主程序不应该直接播放音频、控制屏幕或控制 LED。
-
-主程序只负责发布状态。外部程序负责消费状态并执行提示动作。
-
-推荐接口：
-
-```text
-/run/wlan0-bootstrap/status.json
-/run/wlan0-bootstrap/events.sock
-```
-
-### 10.1 状态快照
-
-`status.json` 保存当前状态，供后启动的外部程序读取。
-
-示例：
-
-```json
-{
-  "state": "ProvisioningApRunning",
-  "ssid": "wlan0-bootstrap-1234",
-  "address": "192.168.4.1",
-  "last_error": null
-}
-```
-
-写入必须原子化，避免读到半截文件。
-
-### 10.2 事件流
-
-`events.sock` 使用 Unix domain socket。事件格式采用 newline-delimited JSON。
-
-示例：
-
-```json
-{"type":"state_changed","state":"Scanning"}
-{"type":"known_network_found","ssid":"HomeWiFi","signal":86}
-{"type":"connecting","ssid":"HomeWiFi"}
-{"type":"connected","ssid":"HomeWiFi","ip":"192.168.1.23"}
-{"type":"ap_started","ssid":"wlan0-bootstrap-1234","addr":"192.168.4.1"}
-{"type":"connection_failed","ssid":"HomeWiFi","reason":"wrong_password"}
-```
-
-好处：
-
-- 音频、屏幕、LED 程序可以独立开发和部署。
-- 没有订阅者时主程序仍正常运行。
-- 不需要主程序启动子进程。
-- 比 D-Bus 更适合精简 Buildroot。
-- 后续也可以增加一个小 CLI 工具读取状态。
-
-## 11. 错误分类
-
-连接和启动失败需要结构化分类。
-
-建议错误原因：
-
-- `command_missing`
-- `permission_denied`
-- `interface_missing`
-- `interface_busy`
-- `scan_failed`
-- `no_known_network`
-- `network_not_found`
-- `wrong_password`
-- `association_timeout`
-- `dhcp_failed`
-- `ap_start_failed`
-- `storage_failed`
-- `internal_error`
-
-不要只把 `anyhow` 字符串透传到 UI。UI、日志和事件应该使用稳定的错误码加可读消息。
-
-## 12. Buildroot 集成
-
-本项目应该提供一等 Buildroot 集成。
-
-需要补充：
-
-- Buildroot package：
-  - `Config.in`
-  - `wlan0-bootstrap.mk`
-  - 依赖声明
-  - install rule
-- BusyBox init 脚本：
-  - `/etc/init.d/S45wlan0-bootstrap`
-- 默认配置：
-  - `/etc/wlan0-bootstrap/config.toml`
-- 默认数据目录：
-  - `/data/wlan0-bootstrap`
-- 默认运行目录：
-  - `/run/wlan0-bootstrap`
-
-需要文档化的系统依赖：
-
-- `wpa_supplicant`
-- `hostapd`
-- `dnsmasq`
-- `ip` 或 BusyBox 兼容实现
-- `udhcpc`
-
-音频、屏幕、LED 不是主程序依赖。它们应该作为独立可选组件订阅状态事件。
-
-## 13. 重构阶段
-
-### Phase 1：定名和配置
-
-- 将项目、crate、二进制重命名为 `wlan0-bootstrap`。
-- 将仓库目录改为 `wlan0-bootstrap`。
-- 引入运行时配置。
-- 移除编译期配置作为唯一配置来源。
-- 添加配置校验。
-
-### Phase 2：已知网络和启动连接
-
-- 增加 `networks.toml`。
-- 启动时扫描并匹配已知网络。
-- 成功连接后更新已知网络。
-- 没有可用已知网络时进入 AP 配网。
-
-### Phase 3：状态机和事件发布
-
-- 引入显式 `WifiState`。
-- 增加 `status.json`。
-- 增加 `events.sock`。
-- 移除主程序直接音频播放职责。
-
-### Phase 4：Web 配网闭环
-
-- 增加 `/api/status`。
-- 让 UI 展示真实连接状态。
-- 连接失败后恢复 AP 并展示失败原因。
-- 成功后保存网络并进入 connected 状态。
-
-### Phase 5：Buildroot 产品化
-
-- 增加 Buildroot package。
-- 增加 init 脚本。
-- 增加默认配置。
-- 增加目标设备部署文档。
-
-### Phase 6：可靠性完善
-
-- 移除全局破坏性清理。
-- 引入进程 PID 管理。
-- 改进错误分类。
-- 增加单元测试和硬件测试清单。
-
-## 14. 测试重点
-
-必须覆盖：
-
-- 首次启动，没有已知网络。
-- 已有已知网络，自动连接成功。
-- 已有多个已知网络，按优先级选择。
-- 已知网络存在但密码错误。
-- 已知网络扫描不到。
-- DHCP 失败。
-- 配网提交新 Wi-Fi 成功。
-- 配网提交新 Wi-Fi 失败后恢复 AP。
-- 断电时写 `networks.toml`。
-- `/run/wlan0-bootstrap/status.json` 原子更新。
-- 外部事件订阅者后启动时能读取当前状态。
-
-## 15. 最终目标
-
-最终系统应该满足：
-
-- 设备开机后自动联网。
-- 用户无需关心是否进入配网模式。
-- 配网只在必要时出现。
-- 主程序只管理 Wi-Fi bootstrap。
-- 状态提示通过外部订阅者完成。
-- Buildroot 集成简单、清晰、可复制。
-- 代码保持 idiomatic Rust，符合 [RUST_CODE_STYLE.md](RUST_CODE_STYLE.md)。
