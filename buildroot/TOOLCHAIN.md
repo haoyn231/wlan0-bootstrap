@@ -97,8 +97,12 @@ buildroot/deploy-adb.sh
 
 ```text
 /root/wlan0-bootstrap
-/etc/wlan0-bootstrap/config.toml
+/userdata/wlan0-bootstrap/config.toml
 ```
+
+如果运行时配置已经存在，脚本默认保留；只有显式设置
+`OVERWRITE_CONFIG=1` 才会覆盖。安装 init 时还会把只读默认模板安装到
+`/usr/share/wlan0-bootstrap/defaults/config.toml`，并安装 userdata 初始化器。
 
 如果要部署到系统路径并安装 init 脚本：
 
@@ -119,7 +123,7 @@ START_AFTER=1 buildroot/deploy-adb.sh
 部署后可以在设备上运行：
 
 ```sh
-RUST_LOG=debug /root/wlan0-bootstrap --config /etc/wlan0-bootstrap/config.toml
+RUST_LOG=debug /root/wlan0-bootstrap --config /userdata/wlan0-bootstrap/config.toml
 ```
 
 如果要强制进入配网 AP 流程：
@@ -127,8 +131,9 @@ RUST_LOG=debug /root/wlan0-bootstrap --config /etc/wlan0-bootstrap/config.toml
 ```sh
 killall wlan0-bootstrap hostapd dnsmasq wpa_supplicant 2>/dev/null
 iw dev wlan0_ap del 2>/dev/null
-rm -f /data/wlan0-bootstrap/networks.toml
-RUST_LOG=debug /root/wlan0-bootstrap --config /etc/wlan0-bootstrap/config.toml
+mv /userdata/wlan0-bootstrap/networks.toml \
+  /userdata/wlan0-bootstrap/networks.toml.test-backup
+RUST_LOG=debug /root/wlan0-bootstrap --config /userdata/wlan0-bootstrap/config.toml
 ```
 
 正确的 AP+STA 保留路径日志应包含：

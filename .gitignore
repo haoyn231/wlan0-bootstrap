@@ -7,6 +7,7 @@ vendor/
 *.log
 .venv
 tts_env/
+.claude/
 
 # 原始音频文件
 *.mp3

@@ -1089,6 +1089,7 @@ dependencies = [
  "async-trait",
  "axum",
  "hex",
+ "libc",
  "mdns-sd",
  "mime_guess",
  "once_cell",

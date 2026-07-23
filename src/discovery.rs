@@ -1,12 +1,13 @@
 use crate::config::{AppConfig, DiscoveryConfig};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryInfo {
     pub hostname: String,
-    pub address: String,
+    pub addresses: Vec<IpAddr>,
     pub http_port: u16,
 }
 
@@ -20,7 +21,6 @@ pub struct MdnsPublisher {
     config: DiscoveryConfig,
     daemon: Option<ServiceDaemon>,
     registered_fullname: Option<String>,
-    published_hostname: Option<String>,
 }
 
 impl MdnsPublisher {
@@ -29,16 +29,7 @@ impl MdnsPublisher {
             config,
             daemon: None,
             registered_fullname: None,
-            published_hostname: None,
         }
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.config.mdns_enabled
-    }
-
-    pub fn published_hostname(&self) -> Option<String> {
-        self.published_hostname.clone()
     }
 
     pub async fn publish(&mut self, info: &DiscoveryInfo) -> Result<()> {
@@ -46,17 +37,12 @@ impl MdnsPublisher {
             return Ok(());
         }
 
-        self.stop().await;
         let http_service_enabled = self.config.http_service_enabled;
         let http_service_type = self.config.http_service_type.clone();
         let http_service_name = normalize_service_name(&self.config.http_service_name);
         let daemon = self.ensure_daemon()?;
 
         if http_service_enabled {
-            let address = info
-                .address
-                .parse::<Ipv4Addr>()
-                .with_context(|| format!("invalid discovery IPv4 address {}", info.address))?;
             let properties = [
                 ("path", "/"),
                 ("state", "connected"),
@@ -66,35 +52,41 @@ impl MdnsPublisher {
                 &http_service_type,
                 &http_service_name,
                 &info.mdns_hostname(),
-                IpAddr::V4(address),
+                info.addresses.as_slice(),
                 info.http_port,
                 &properties[..],
             )
             .context("failed to create mDNS service info")?;
             let fullname = service.get_fullname().to_string();
+            // mdns-sd 支持用同一 fullname 再次 register 来更新地址集合。
+            // 不要在 LAN 地址热插拔时先 unregister：graceful goodbye 的重发窗口内，
+            // 新 probe 可能把本进程仍在发布的旧地址误判成同名主机冲突并改名。
             daemon
                 .register(service)
                 .context("failed to register mDNS HTTP service")?;
             self.registered_fullname = Some(fullname);
         }
 
-        self.published_hostname = Some(info.hostname.clone());
         Ok(())
     }
 
     pub async fn stop(&mut self) {
         if let (Some(daemon), Some(fullname)) = (&self.daemon, self.registered_fullname.take()) {
-            if let Err(err) = daemon.unregister(&fullname) {
-                tracing::warn!("failed to unregister mDNS service {}: {}", fullname, err);
+            match daemon.unregister(&fullname) {
+                Ok(receiver) => {
+                    match tokio::time::timeout(Duration::from_secs(2), receiver.recv_async()).await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            tracing::warn!("failed to receive mDNS unregister status: {err}");
+                        }
+                        Err(_) => tracing::warn!("mDNS unregister status timed out"),
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("failed to unregister mDNS service {fullname}: {err}");
+                }
             }
-        }
-        self.published_hostname = None;
-    }
-
-    pub async fn shutdown(&mut self) {
-        self.stop().await;
-        if let Some(daemon) = self.daemon.take() {
-            let _ = daemon.shutdown();
         }
     }
 
@@ -106,12 +98,18 @@ impl MdnsPublisher {
     }
 }
 
-pub async fn build_discovery_info(config: &AppConfig, address: &str) -> Result<DiscoveryInfo> {
+pub async fn build_discovery_info(
+    config: &AppConfig,
+    addresses: &[IpAddr],
+) -> Result<DiscoveryInfo> {
+    if addresses.is_empty() {
+        return Err(anyhow::anyhow!("mDNS requires at least one LAN address"));
+    }
     let hostname = resolve_discovery_hostname(config).await?;
-    let http_port = config.bind_addr()?.port();
+    let http_port = config.web_bind_addr()?.port();
     Ok(DiscoveryInfo {
         hostname,
-        address: address.to_string(),
+        addresses: addresses.to_vec(),
         http_port,
     })
 }
@@ -226,13 +224,6 @@ pub fn format_ap_ssid(prefix: &str, device_id: &str) -> String {
     }
 }
 
-pub fn validate_discovery_address(address: &str) -> Result<()> {
-    address
-        .parse::<Ipv4Addr>()
-        .map(|_| ())
-        .map_err(|_| anyhow!("discovery requires an IPv4 address, got {}", address))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,17 +258,11 @@ mod tests {
     fn discovery_info_formats_http_url() {
         let info = DiscoveryInfo {
             hostname: "wlan-bootstrap-123456.local".to_string(),
-            address: "192.168.1.88".to_string(),
+            addresses: vec!["192.168.1.88".parse().expect("address should parse")],
             http_port: 80,
         };
 
         assert_eq!(info.mdns_hostname(), "wlan-bootstrap-123456.local.");
-    }
-
-    #[test]
-    fn validates_ipv4_discovery_address() {
-        assert!(validate_discovery_address("192.168.1.88").is_ok());
-        assert!(validate_discovery_address("not-an-ip").is_err());
     }
 
     #[test]

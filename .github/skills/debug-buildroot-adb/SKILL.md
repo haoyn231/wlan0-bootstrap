@@ -1,6 +1,6 @@
 ---
 name: debug-buildroot-adb
-description: Deploy and debug this repository's wlan0-bootstrap binary on an ADB-connected Buildroot device. Use when the user asks to test on the device, enter adb shell, push target/armv7-unknown-linux-musleabihf/release/wlan0-bootstrap to /root/, run the daemon manually, inspect logs/status files, or debug Wi-Fi provisioning behavior on real hardware.
+description: Deploy and debug this repository's wlan0-bootstrap binary on an ADB-connected RK3576 Buildroot device. Use when the user asks to test on the device, enter adb shell, deploy the aarch64 release binary, run the daemon manually, inspect v2 status files, or debug Wi-Fi provisioning behavior on real hardware.
 ---
 
 # Debug Buildroot ADB
@@ -10,19 +10,17 @@ description: Deploy and debug this repository's wlan0-bootstrap binary on an ADB
 Use this workflow for real-device debugging of `wlan0-bootstrap` on the Buildroot target.
 
 1. Confirm the workspace is the `wlan0-bootstrap` repository.
-2. Ensure the ARMv7 release binary exists:
+2. Ensure the aarch64 release binary exists:
 
 ```bash
-test -x ./target/armv7-unknown-linux-musleabihf/release/wlan0-bootstrap
+test -x ./target/aarch64-unknown-linux-musl/release/wlan0-bootstrap
 ```
 
 If it is missing, build it before deploying:
 
 ```bash
-env PATH=/home/hao/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:/bin \
-  /home/hao/.cargo/bin/cross build \
-  --target=armv7-unknown-linux-musleabihf \
-  --release
+RUSTFLAGS="-C linker=rust-lld" \
+  cargo build --target=aarch64-unknown-linux-musl --release
 ```
 
 3. Check that exactly one ADB device is connected:
@@ -33,10 +31,10 @@ adb devices
 
 If no device is listed, stop and report that the device is not connected or ADB is not authorized.
 
-4. Push the binary to the device:
+4. Deploy the binary and config with the repository script:
 
 ```bash
-adb push ./target/armv7-unknown-linux-musleabihf/release/wlan0-bootstrap /root/
+buildroot/deploy-adb.sh
 ```
 
 5. Enter the device shell:
@@ -60,11 +58,12 @@ For the full project-level test matrix, use `docs/DEVICE_TEST_FLOW.md`. It cover
 Prefer running the daemon manually first so failures are visible in the terminal:
 
 ```sh
-mkdir -p /data/wlan0-bootstrap /run/wlan0-bootstrap
-RUST_LOG=debug /root/wlan0-bootstrap --config /etc/wlan0-bootstrap/config.toml
+awk '$2 == "/userdata" { found = 1 } END { exit found ? 0 : 1 }' /proc/mounts
+mkdir -p /userdata/wlan0-bootstrap /run/wlan0-bootstrap
+RUST_LOG=debug /root/wlan0-bootstrap --config /userdata/wlan0-bootstrap/config.toml
 ```
 
-If the installed config is unavailable, inspect fallback behavior or push a known config separately only after confirming with the user.
+If the runtime config is unavailable, inspect the init/default-template installation or push a known config separately only after confirming with the user. The daemon has no embedded config fallback.
 
 Useful checks inside `adb shell`:
 
@@ -76,8 +75,8 @@ which dnsmasq
 which ip
 which udhcpc
 cat /run/wlan0-bootstrap/status.json
-ls -la /run/wlan0-bootstrap /data/wlan0-bootstrap
-cat /data/wlan0-bootstrap/networks.toml
+ls -la /run/wlan0-bootstrap /userdata/wlan0-bootstrap
+cat /userdata/wlan0-bootstrap/networks.toml
 ```
 
 Use the project boundary: Wi-Fi, AP, DHCP, and interface operations are performed by system tools (`wpa_supplicant`, `hostapd`, `dnsmasq`, `ip`, `udhcpc`). Do not replace them with custom implementations during debugging.
@@ -88,12 +87,12 @@ Use `scripts/adb-provision-api.sh` when the user wants Codex to drive the Web pr
 
 The script:
 
-1. Pushes the ARMv7 binary to `/root/wlan0-bootstrap`.
-2. Pushes a debug config to `/root/wlan0-bootstrap-debug.toml`.
-3. Rewrites the debug config `bind_addr` to `0.0.0.0:80`.
+1. Pushes the aarch64 binary to `/root/wlan0-bootstrap`.
+2. Pushes `configs.toml` as `/root/wlan0-bootstrap-debug.toml`.
+3. Ensures the debug Web listener uses `0.0.0.0:80`.
 4. Starts the daemon through `adb shell`.
 5. Runs `adb forward tcp:18080 tcp:80`.
-6. Calls `/api/status`, `/api/connect`, and polls until `Connected` or failure.
+6. Calls `/api/v2/network`, `/api/v2/network/connect`, and polls until `Connected` or failure.
 
 Example:
 

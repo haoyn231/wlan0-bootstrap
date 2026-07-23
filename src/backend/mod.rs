@@ -1,6 +1,5 @@
 mod ap;
 mod dhcp;
-mod discovery;
 mod lifecycle;
 mod provisioning;
 mod scan;
@@ -9,7 +8,7 @@ mod wpa;
 
 use crate::config::AppConfig;
 use crate::device_profile::DeviceProfile;
-use crate::discovery::MdnsPublisher;
+use crate::status::ApRole;
 use crate::status::StatusPublisher;
 use crate::structs::Network;
 use std::sync::{Arc, Mutex};
@@ -31,17 +30,15 @@ pub struct WpaCtrlBackend {
     pub(super) dnsmasq: tokio::sync::Mutex<Option<Child>>,
     pub(super) current_ap_interface: tokio::sync::Mutex<Option<String>>,
     pub(super) created_ap_interface: tokio::sync::Mutex<Option<String>>,
+    pub(super) current_ap_gateway_cidr: tokio::sync::Mutex<Option<String>>,
+    pub(super) current_ap_role: tokio::sync::Mutex<Option<ApRole>>,
     pub(super) cmd_ctrl: Arc<Mutex<Option<WpaController>>>,
     pub(super) device_profile: RwLock<Option<DeviceProfile>>,
     pub(super) scan_cache: RwLock<Vec<Network>>,
-    pub(super) mdns: tokio::sync::Mutex<MdnsPublisher>,
-    /// 用于拼接业务服务 URL 的 query 参数。
-    pub(super) upload_token: String,
 }
 
 impl WpaCtrlBackend {
-    pub fn new(config: Arc<AppConfig>, status: Arc<StatusPublisher>, upload_token: String) -> Self {
-        let discovery = config.discovery.clone();
+    pub fn new(config: Arc<AppConfig>, status: Arc<StatusPublisher>) -> Self {
         Self {
             config,
             status,
@@ -50,15 +47,11 @@ impl WpaCtrlBackend {
             dnsmasq: tokio::sync::Mutex::new(None),
             current_ap_interface: tokio::sync::Mutex::new(None),
             created_ap_interface: tokio::sync::Mutex::new(None),
+            current_ap_gateway_cidr: tokio::sync::Mutex::new(None),
+            current_ap_role: tokio::sync::Mutex::new(None),
             cmd_ctrl: Arc::new(Mutex::new(None)),
             device_profile: RwLock::new(None),
             scan_cache: RwLock::new(Vec::new()),
-            mdns: tokio::sync::Mutex::new(MdnsPublisher::new(discovery)),
-            upload_token,
         }
-    }
-
-    pub fn config(&self) -> &AppConfig {
-        &self.config
     }
 }
