@@ -43,7 +43,8 @@
 - crate/package/binary 名称：`wlan0-bootstrap`
 - 仓库目录：`wlan0-bootstrap`
 
-本项目的重构蓝图见 [docs/REFACTOR_BLUEPRINT.md](docs/REFACTOR_BLUEPRINT.md)。后续开发必须以该蓝图为准。
+当前实现边界以 [README.md](README.md)、本文档和 [`docs/README.md`](docs/README.md)
+列出的现行文档为准，不再维护已完成实施的历史重构蓝图。
 
 ## 边界决策
 

@@ -125,3 +125,18 @@ success_status_min = 200
 success_status_max = 399
 interval_seconds = 10
 timeout_ms = 2000
+
+[[services]]
+id = "device-ota"
+name = "OTA 管理界面"
+port = 18081
+path = "/ui/"
+
+[services.health]
+kind = "http"
+path = "/ui/"
+method = "GET"
+success_status_min = 200
+success_status_max = 399
+interval_seconds = 10
+timeout_ms = 2000

@@ -8,8 +8,8 @@ Usage:
 
 Environment:
   HOST_PORT=18080                         Host port forwarded to device port 80.
-  LOCAL_BIN=./target/armv7-unknown-linux-musleabihf/release/wlan0-bootstrap
-  BASE_CONFIG=./buildroot/package/wlan0-bootstrap/config.toml
+  LOCAL_BIN=./target/aarch64-unknown-linux-musl/release/wlan0-bootstrap
+  BASE_CONFIG=./configs.toml
   REMOTE_BIN=/root/wlan0-bootstrap
   REMOTE_CONFIG=/root/wlan0-bootstrap-debug.toml
   STOP_AFTER_CONNECTED=1                  Kill the debug daemon after Connected.
@@ -29,8 +29,8 @@ ssid="$1"
 password="${2:-}"
 
 host_port="${HOST_PORT:-18080}"
-local_bin="${LOCAL_BIN:-./target/armv7-unknown-linux-musleabihf/release/wlan0-bootstrap}"
-base_config="${BASE_CONFIG:-./buildroot/package/wlan0-bootstrap/config.toml}"
+local_bin="${LOCAL_BIN:-./target/aarch64-unknown-linux-musl/release/wlan0-bootstrap}"
+base_config="${BASE_CONFIG:-./configs.toml}"
 remote_bin="${REMOTE_BIN:-/root/wlan0-bootstrap}"
 remote_config="${REMOTE_CONFIG:-/root/wlan0-bootstrap-debug.toml}"
 stop_after_connected="${STOP_AFTER_CONNECTED:-1}"
@@ -48,7 +48,7 @@ require_cmd python3
 
 if [[ ! -x "$local_bin" ]]; then
   echo "missing executable: $local_bin" >&2
-  echo "build it first with cross build --target=armv7-unknown-linux-musleabihf --release" >&2
+  echo 'build it first with RUSTFLAGS="-C linker=rust-lld" cargo build --target=aarch64-unknown-linux-musl --release' >&2
   exit 1
 fi
 
@@ -92,7 +92,7 @@ api="http://127.0.0.1:${host_port}"
 
 echo "Waiting for provisioning API..."
 for _ in $(seq 1 60); do
-  if curl -fsS "${api}/api/status" >/tmp/wlan0-bootstrap-status.json 2>/dev/null; then
+  if curl -fsS "${api}/api/v2/network" >/tmp/wlan0-bootstrap-status.json 2>/dev/null; then
     cat /tmp/wlan0-bootstrap-status.json
     echo
     break
@@ -117,15 +117,15 @@ PY
 )"
 
 echo "Submitting Wi-Fi credentials for SSID: ${ssid}"
-curl -fsS -H "Content-Type: application/json" -d "$payload" "${api}/api/connect"
+curl -fsS -H "Content-Type: application/json" -d "$payload" "${api}/api/v2/network/connect"
 echo
 
 echo "Polling status..."
 for _ in $(seq 1 90); do
-  status="$(curl -fsS "${api}/api/status")"
+  status="$(curl -fsS "${api}/api/v2/network")"
   echo "$status"
 
-  state="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("state",""))' <<<"$status")"
+  state="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("network",{}).get("observed",{}).get("phase",""))' <<<"$status")"
   if [[ "$state" == "Connected" ]]; then
     echo "Connected."
     if [[ "$stop_after_connected" == "1" ]]; then
@@ -136,7 +136,7 @@ for _ in $(seq 1 90); do
   fi
 
   if [[ "$state" == "Failed" ]]; then
-    reason="$(python3 -c 'import json,sys; data=json.load(sys.stdin); err=data.get("last_error") or {}; print(err.get("reason",""))' <<<"$status")"
+    reason="$(python3 -c 'import json,sys; data=json.load(sys.stdin); observed=data.get("network",{}).get("observed",{}); err=observed.get("last_error") or data.get("provisioning",{}).get("last_error") or {}; print(err.get("reason",""))' <<<"$status")"
     if [[ "$reason" != "no_known_network" && "$reason" != "scan_failed" ]]; then
       echo "Provisioning failed: ${reason}" >&2
       adb shell "tail -n 80 /tmp/wlan0-bootstrap-debug.log" || true

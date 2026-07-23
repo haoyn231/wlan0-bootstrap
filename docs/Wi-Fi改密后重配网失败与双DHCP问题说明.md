@@ -26,13 +26,22 @@ wlan0 inet 192.168.110.154/24 secondary dynamic
 default via 192.168.110.1 proto dhcp src 192.168.110.154
 ```
 
-但 `wlan0-bootstrap` 的状态文件记录的是另一个地址：
+但 `wlan0-bootstrap` 的 v2 状态文件记录的是另一个地址：
 
 ```json
 {
-  "state": "Connected",
-  "ssid": "Moonlight_701",
-  "address": "192.168.110.26"
+  "schema_version": 2,
+  "network": {
+    "observed": {
+      "phase": "Connected",
+      "station": {
+        "state": "connected",
+        "interface": "wlan0",
+        "ssid": "Moonlight_701",
+        "address": "192.168.110.26"
+      }
+    }
+  }
 }
 ```
 

@@ -702,6 +702,26 @@ mod tests {
         assert_eq!(url, "http://[2001:db8::1]:8000/upload?token=abc");
     }
 
+    #[test]
+    fn default_device_ota_service_builds_usb_url() {
+        let config =
+            AppConfig::load_from_str(include_str!("../configs.toml")).expect("config should parse");
+        let service = config
+            .services
+            .iter()
+            .find(|service| service.id == "device-ota")
+            .expect("device OTA service should exist");
+        let url = build_url(
+            "192.168.100.1".parse().expect("USB IPv4 should parse"),
+            service.port,
+            &service.path,
+            service.query.as_deref(),
+            "",
+        );
+
+        assert_eq!(url, "http://192.168.100.1:18081/ui/");
+    }
+
     fn healthy_candidate(url: &str) -> AccessCandidate {
         AccessCandidate {
             kind: AccessLinkKind::Ethernet,

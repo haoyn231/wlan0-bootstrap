@@ -650,4 +650,19 @@ mod tests {
         config.services[0].health.path = "/ready".to_string();
         assert!(config.validate().is_ok());
     }
+
+    #[test]
+    fn default_config_includes_device_ota_ui() {
+        let config = valid_config();
+        let service = config
+            .services
+            .iter()
+            .find(|service| service.id == "device-ota")
+            .expect("device OTA service should exist");
+
+        assert_eq!(service.port, 18081);
+        assert_eq!(service.path, "/ui/");
+        assert!(matches!(service.health.kind, HealthCheckKind::Http));
+        assert_eq!(service.health.path, "/ui/");
+    }
 }

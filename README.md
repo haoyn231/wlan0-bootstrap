@@ -14,7 +14,7 @@
 
 - `wpa_supplicant`
 - `hostapd`
-- `dnsmasq`
+- `dnsmasq` 
 - `ip`
 - `iw`
 - `udhcpc`
@@ -97,6 +97,28 @@ timeout_ms = 2000
 
 未提供 `[business_ap]`、`[network_policy]`、`[control]` 或 `[services.health]` 时使用 serde 默认值；默认行为仍是持久启用 STA、关闭业务 AP、连接失败进入配网。
 
+默认配置还声明了 OTA 客户端管理界面：
+
+```toml
+[[services]]
+id = "device-ota"
+name = "OTA 管理界面"
+port = 18081
+path = "/ui/"
+
+[services.health]
+kind = "http"
+path = "/ui/"
+method = "GET"
+success_status_min = 200
+success_status_max = 399
+interval_seconds = 10
+timeout_ms = 2000
+```
+
+当 `usb0` 地址为 `192.168.100.1` 且健康检查通过时，服务入口为
+`http://192.168.100.1:18081/ui/`。
+
 ## v2 状态与访问入口
 
 运行时文件：
@@ -178,5 +200,7 @@ cargo clippy -- -D warnings
 cargo test
 RUSTFLAGS="-C linker=rust-lld" cargo build --target=aarch64-unknown-linux-musl --release
 ```
+
+更多设备操作、持久化和历史问题文档见 [`docs/README.md`](docs/README.md)。
 
 真实设备网络回归见 [docs/DEVICE_TEST_FLOW.md](docs/DEVICE_TEST_FLOW.md)。本次 RK3576 v2 部署和实机结果见 [docs/RK3576_V2_DEVICE_TEST_REPORT.md](docs/RK3576_V2_DEVICE_TEST_REPORT.md)。

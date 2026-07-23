@@ -2,7 +2,6 @@
 
 USERDATA_ROOT="${USERDATA_ROOT:-/userdata}"
 DATA_DIR="${DATA_DIR:-$USERDATA_ROOT/wlan0-bootstrap}"
-LEGACY_PERSIST_DATA_DIR="${LEGACY_PERSIST_DATA_DIR:-/persist/wlan0-bootstrap}"
 LEGACY_DATA_DIR="${LEGACY_DATA_DIR:-/data/wlan0-bootstrap}"
 LEGACY_CONFIG="${LEGACY_CONFIG:-/etc/wlan0-bootstrap/config.toml}"
 DEFAULT_CONFIG="${DEFAULT_CONFIG:-/usr/share/wlan0-bootstrap/defaults/config.toml}"
@@ -56,10 +55,9 @@ copy_config_if_missing() {
 
 	tmp="$DATA_DIR/.config.migrate.$$"
 	rm -f "$tmp"
-	# 旧配置即使被复制到 userdata，仍可能显式指向 /persist 或 /data。
+	# 旧配置即使被复制到 userdata，仍可能显式指向 /data。
 	# 导入时同步修正 data_dir，否则新 daemon 会继续把状态写回旧目录。
 	if sed \
-		-e "s|^data_dir[[:space:]]*=[[:space:]]*\"/persist/wlan0-bootstrap\"[[:space:]]*$|data_dir = \"$DATA_DIR\"|" \
 		-e "s|^data_dir[[:space:]]*=[[:space:]]*\"/data/wlan0-bootstrap\"[[:space:]]*$|data_dir = \"$DATA_DIR\"|" \
 		-e "s|^data_dir[[:space:]]*=[[:space:]]*\"/userdata/wlan0-bootstrap\"[[:space:]]*$|data_dir = \"$DATA_DIR\"|" \
 		"$src" >"$tmp" && [ -s "$tmp" ]; then
@@ -82,16 +80,14 @@ fi
 mkdir -p "$DATA_DIR"
 chmod 0700 "$DATA_DIR"
 
-# 运行时配置只在 userdata 中不存在时初始化。优先导入上一版正式
-# /persist 配置，再兼容更早的 /etc 配置；新设备使用 rootfs 随附的只读模板。
+# 运行时配置只在 userdata 中不存在时初始化。优先兼容旧 /etc 配置；
+# 新设备使用 rootfs 随附的只读模板。
 if [ -L "$DATA_DIR/config.toml" ]; then
 	log_msg "$DATA_DIR/config.toml must not be a symbolic link"
 	exit 1
 fi
 if [ ! -e "$DATA_DIR/config.toml" ]; then
-	if [ -e "$LEGACY_PERSIST_DATA_DIR/config.toml" ] || [ -L "$LEGACY_PERSIST_DATA_DIR/config.toml" ]; then
-		copy_config_if_missing "$LEGACY_PERSIST_DATA_DIR/config.toml" "$DATA_DIR/config.toml" || exit 1
-	elif [ -e "$LEGACY_CONFIG" ] || [ -L "$LEGACY_CONFIG" ]; then
+	if [ -e "$LEGACY_CONFIG" ] || [ -L "$LEGACY_CONFIG" ]; then
 		copy_config_if_missing "$LEGACY_CONFIG" "$DATA_DIR/config.toml" || exit 1
 	elif [ -e "$DEFAULT_CONFIG" ] || [ -L "$DEFAULT_CONFIG" ]; then
 		copy_config_if_missing "$DEFAULT_CONFIG" "$DATA_DIR/config.toml" || exit 1
@@ -106,8 +102,8 @@ fi
 }
 chmod 0600 "$DATA_DIR/config.toml"
 
-# 旧固件曾把状态写入 /persist，更早版本使用 /data。仅在 userdata
-# 中不存在同名文件时按此顺序导入，重复启动不会覆盖新状态。
+# 更早版本曾把状态写入 /data。仅在 userdata 中不存在同名文件时导入，
+# 重复启动不会覆盖新状态。
 for name in networks.toml desired-state.json access.json access.txt upload-token device-id; do
 	dst="$DATA_DIR/$name"
 	if [ -e "$dst" ] || [ -L "$dst" ]; then
@@ -119,9 +115,7 @@ for name in networks.toml desired-state.json access.json access.txt upload-token
 		continue
 	fi
 	src=""
-	if [ -e "$LEGACY_PERSIST_DATA_DIR/$name" ] || [ -L "$LEGACY_PERSIST_DATA_DIR/$name" ]; then
-		src="$LEGACY_PERSIST_DATA_DIR/$name"
-	elif [ -e "$LEGACY_DATA_DIR/$name" ] || [ -L "$LEGACY_DATA_DIR/$name" ]; then
+	if [ -e "$LEGACY_DATA_DIR/$name" ] || [ -L "$LEGACY_DATA_DIR/$name" ]; then
 		src="$LEGACY_DATA_DIR/$name"
 	fi
 	[ -n "$src" ] || continue

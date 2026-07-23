@@ -14,7 +14,9 @@ This file provides repository guidance for `wlan0-bootstrap`.
 - Unauthenticated Web APIs must not expose operational AP/STA toggles; use the local control socket and CLI.
 - The process publishes state. Audio, displays, and LEDs remain separate consumers.
 
-The authoritative architecture is [docs/REFACTOR_BLUEPRINT.md](docs/REFACTOR_BLUEPRINT.md).
+The current architecture is documented in [README.md](README.md), this file, and the maintained
+documents indexed by [docs/README.md](docs/README.md). Historical implementation blueprints are not
+kept as parallel sources of truth.
 
 ## Development commands
 
