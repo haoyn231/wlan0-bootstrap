@@ -1,63 +1,93 @@
 <!doctype html>
 <html lang="zh-CN">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>配网界面</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>wlan0 bootstrap</title>
     <link rel="stylesheet" href="style.css">
   </head>
   <body>
-    <main class="page" role="main">
-      <header class="topbar" role="banner">
+    <main class="page">
+      <header class="topbar">
         <div class="brand">
-          <img src="assets/current-robotics-icon-white.svg" alt="Current Robotics" class="logo company-logo-mark">
-          <div class="brand-text">
-            <h1>配网界面</h1>
+          <img src="assets/current-robotics-icon-white.svg" alt="Current Robotics" class="brand-mark">
+          <div>
+            <h1>wlan0 bootstrap</h1>
+            <p>服务入口与网络管理</p>
           </div>
         </div>
-        <button id="refresh-btn" class="btn primary">重新扫描</button>
+        <div id="backend-pill" class="pill neutral">正在初始化网络</div>
       </header>
 
-      <section id="discovery-hint" class="discovery-hint" aria-live="polite"></section>
+      <nav class="tabs" aria-label="管理视图">
+        <button class="tab active" data-view="access">服务入口</button>
+        <button class="tab" data-view="network">网络管理</button>
+      </nav>
 
-      <section class="card" id="scanner" aria-live="polite">
-        <div class="card-body">
-          <div id="wifi-list" class="wifi-list" aria-label="可用 Wi‑Fi 列表">
-            <div class="scanner-status">
-              <div class="spinner" aria-hidden="true"></div>
-              <div class="scanner-text">正在扫描 Wi‑Fi...</div>
-            </div>
+      <section id="access-view" class="view active">
+        <div class="section-heading">
+          <div>
+            <h2>服务入口</h2>
+            <p>入口会随接口地址和服务健康状态持续更新。</p>
           </div>
+          <span id="access-updated" class="muted"></span>
+        </div>
+        <div id="service-list" class="service-list">
+          <div class="empty">正在发现本机服务和可用链路…</div>
+        </div>
+      </section>
+
+      <section id="network-view" class="view">
+        <div class="state-grid">
+          <article class="state-card">
+            <span>STA 目标 / 实况</span>
+            <strong id="sta-state">—</strong>
+            <small id="sta-detail"></small>
+          </article>
+          <article class="state-card">
+            <span>业务 AP 目标 / 实况</span>
+            <strong id="ap-state">—</strong>
+            <small id="ap-detail"></small>
+          </article>
+          <article class="state-card">
+            <span>配网会话</span>
+            <strong id="provisioning-state">—</strong>
+            <small id="provisioning-detail"></small>
+          </article>
+        </div>
+
+        <div id="network-error" class="notice error hidden"></div>
+        <div class="section-heading network-heading">
+          <div>
+            <h2>Wi‑Fi 网络</h2>
+            <p>提交成功后会保存凭据并持久启用 STA。</p>
+          </div>
+          <button id="refresh-btn" class="btn primary">扫描</button>
+        </div>
+        <div id="wifi-list" class="wifi-list">
+          <div class="empty">点击“扫描”读取附近 Wi‑Fi。</div>
         </div>
       </section>
 
       <footer class="footer">
-        <div class="copyright">配网界面</div>
-        <div class="maker">
-          <img src="assets/current-robotics-white.svg" alt="Current Robotics">
-        </div>
+        <span>schema v2</span>
+        <img src="assets/current-robotics-white.svg" alt="Current Robotics">
       </footer>
-
-      <!-- 密码模态框 -->
-      <div id="passwordModal" class="modal" aria-hidden="true" role="dialog" aria-modal="true">
-        <div class="modal-card">
-          <button class="modal-close" id="modal-close" aria-label="关闭">×</button>
-          <header class="modal-header">
-            <h2 id="modal-ssid-name">连接 Wi‑Fi</h2>
-          </header>
-          <form id="connect-form" class="modal-body">
-            <label class="label">密码</label>
-            <input id="password-input" class="input" type="password" autocomplete="new-password" />
-            <div id="connection-status" class="status" aria-live="polite"></div>
-          </form>
-          <footer class="modal-footer">
-            <button id="cancel-btn" class="btn">取消</button>
-            <button id="connect-btn" type="submit" form="connect-form" class="btn primary">连接</button>
-          </footer>
-        </div>
-      </div>
     </main>
 
+    <div id="password-modal" class="modal" aria-hidden="true" role="dialog" aria-modal="true">
+      <form id="connect-form" class="modal-card">
+        <button type="button" id="modal-close" class="modal-close" aria-label="关闭">×</button>
+        <h2 id="modal-title">连接 Wi‑Fi</h2>
+        <label for="password-input">密码</label>
+        <input id="password-input" type="password" autocomplete="new-password">
+        <div id="connection-status" class="connection-status"></div>
+        <div class="modal-actions">
+          <button type="button" id="cancel-btn" class="btn">取消</button>
+          <button type="submit" id="connect-btn" class="btn primary">连接</button>
+        </div>
+      </form>
+    </div>
     <script src="app.js"></script>
   </body>
 </html>
