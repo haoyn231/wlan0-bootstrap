@@ -1,20 +1,17 @@
-use crate::access::access_for_request_host;
+use crate::access::AccessRegistry;
 use crate::config::AppConfig;
 use crate::embed::EmbedFrontend;
 use crate::network::NetworkHandle;
-use crate::status::{StatusPublisher, SCHEMA_VERSION};
+use crate::status::StatusPublisher;
 use crate::structs::{ConnectAccepted, ConnectionRequest};
 use crate::traits::UiAssetProvider;
-use anyhow::Context;
 use axum::body::{boxed, Body};
-use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::extract::State;
+use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router, Server};
-use qrcode::{render::svg, QrCode};
 use serde::Serialize;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -22,7 +19,8 @@ use tokio::task::JoinHandle;
 struct AppState {
     status: Arc<StatusPublisher>,
     network: NetworkHandle,
-    ui_provider: Arc<dyn UiAssetProvider>,
+    access: Arc<AccessRegistry>,
+    ui: Arc<dyn UiAssetProvider>,
 }
 
 pub struct WebServer {
@@ -31,16 +29,8 @@ pub struct WebServer {
 }
 
 #[derive(Serialize)]
-struct AccessResponse {
-    schema_version: u8,
-    access: crate::status::AccessState,
-}
-
-#[derive(Serialize)]
-struct NetworkResponse {
-    schema_version: u8,
-    network: crate::status::NetworkState,
-    provisioning: crate::status::ProvisioningState,
+struct AccessResponse<T> {
+    access: T,
 }
 
 impl WebServer {
@@ -48,30 +38,28 @@ impl WebServer {
         config: &AppConfig,
         status: Arc<StatusPublisher>,
         network: NetworkHandle,
+        access: Arc<AccessRegistry>,
     ) -> anyhow::Result<Self> {
         let state = Arc::new(AppState {
             status,
             network,
-            ui_provider: Arc::new(EmbedFrontend::new()),
+            access,
+            ui: Arc::new(EmbedFrontend::new()),
         });
-        let app = build_router(state);
-        let bind_addr = config.web_bind_addr()?;
-        let listener = std::net::TcpListener::bind(bind_addr)
-            .with_context(|| format!("failed to bind web server to {bind_addr}"))?;
-        listener
-            .set_nonblocking(true)
-            .context("failed to configure web server listener")?;
+        let app = router(state);
+        let address = config.web_bind_addr()?;
+        let listener = std::net::TcpListener::bind(address)?;
+        listener.set_nonblocking(true)?;
         let (stop_tx, stop_rx) = oneshot::channel();
-        tracing::info!("web server listening on {bind_addr}");
+        tracing::info!("web server listening on {address}");
         let task = tokio::spawn(async move {
-            Server::from_tcp(listener)
-                .context("failed to create web server")?
+            Server::from_tcp(listener)?
                 .serve(app.into_make_service())
                 .with_graceful_shutdown(async move {
                     let _ = stop_rx.await;
                 })
-                .await
-                .context("web server failed")
+                .await?;
+            Ok(())
         });
         Ok(Self {
             stop: Some(stop_tx),
@@ -83,8 +71,8 @@ impl WebServer {
         let task = self
             .task
             .as_mut()
-            .context("web server task is not running")?;
-        let result = task.await.context("web server task failed")?;
+            .ok_or_else(|| anyhow::anyhow!("web server is not running"))?;
+        let result = task.await?;
         self.task.take();
         result
     }
@@ -94,76 +82,49 @@ impl WebServer {
             let _ = stop.send(());
         }
         if let Some(task) = self.task.take() {
-            task.await.context("web server task failed")??;
+            task.await??;
         }
         Ok(())
     }
 }
 
-fn build_router(state: Arc<AppState>) -> Router {
+fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/api/v2/overview", get(api_overview))
+        .route("/api/status", get(api_status))
+        .route("/api/scan", get(api_cached_scan).post(api_scan))
+        .route("/api/connect", post(api_connect))
+        .route("/api/access", get(api_access))
+        .route("/api/v2/overview", get(api_status))
         .route("/api/v2/access", get(api_access))
-        .route("/api/v2/network", get(api_network))
-        .route("/api/v2/network/scan", get(api_scan).post(api_refresh_scan))
+        .route("/api/v2/network/scan", get(api_cached_scan).post(api_scan))
         .route("/api/v2/network/connect", post(api_connect))
-        .route("/api/v2/qr", get(api_qr))
-        .route("/generate_204", get(handle_captive_portal))
-        .fallback(get(serve_static_asset))
+        .route("/generate_204", get(captive_portal))
+        .fallback(get(static_asset))
         .with_state(state)
 }
 
-async fn api_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
-    let mut snapshot = state.status.snapshot().await;
-    snapshot.access = access_for_request_host(
-        &snapshot.access,
-        headers
-            .get(header::HOST)
-            .and_then(|value| value.to_str().ok()),
-    );
-    (StatusCode::OK, Json(snapshot))
+async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    (StatusCode::OK, Json(state.status.snapshot().await))
 }
 
-async fn api_access(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
-    let snapshot = state.status.snapshot().await;
-    let access = access_for_request_host(
-        &snapshot.access,
-        headers
-            .get(header::HOST)
-            .and_then(|value| value.to_str().ok()),
-    );
-    (
-        StatusCode::OK,
-        Json(AccessResponse {
-            schema_version: SCHEMA_VERSION,
-            access,
-        }),
-    )
-}
-
-async fn api_network(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let snapshot = state.status.snapshot().await;
-    (
-        StatusCode::OK,
-        Json(NetworkResponse {
-            schema_version: SCHEMA_VERSION,
-            network: snapshot.network,
-            provisioning: snapshot.provisioning,
-        }),
-    )
-}
-
-async fn api_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn api_cached_scan(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     (StatusCode::OK, Json(state.network.cached_networks().await))
 }
 
-async fn api_refresh_scan(State(state): State<Arc<AppState>>) -> Response {
-    match state.network.refresh_scan().await {
-        Ok(networks) => (StatusCode::OK, Json(networks)).into_response(),
-        Err(err) if err.to_string().contains("in progress") => api_error(
+async fn api_scan(State(state): State<Arc<AppState>>) -> Response {
+    if !state.status.snapshot().await.provisioning.active {
+        return api_error(
             StatusCode::CONFLICT,
-            "busy",
-            "another network operation is already in progress",
+            "provisioning_inactive",
+            "provisioning is not active",
+        );
+    }
+    match state.network.scan().await {
+        Ok(networks) => (StatusCode::OK, Json(networks)).into_response(),
+        Err(err) if err.to_string().contains("scan_unavailable_in_tdm") => api_error(
+            StatusCode::CONFLICT,
+            "scan_unavailable_in_tdm",
+            "live scan is unavailable while the primary interface hosts the provisioning AP",
         ),
         Err(err) => api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -175,16 +136,23 @@ async fn api_refresh_scan(State(state): State<Arc<AppState>>) -> Response {
 
 async fn api_connect(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<ConnectionRequest>,
+    Json(request): Json<ConnectionRequest>,
 ) -> Response {
-    if payload.ssid.trim().is_empty() {
+    if request.ssid.trim().is_empty() {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_ssid",
             "SSID must not be empty",
         );
     }
-    match state.network.try_connect(payload) {
+    if !state.status.snapshot().await.provisioning.active {
+        return api_error(
+            StatusCode::CONFLICT,
+            "provisioning_inactive",
+            "provisioning is not active",
+        );
+    }
+    match state.network.connect(request) {
         Ok(()) => (
             StatusCode::ACCEPTED,
             Json(ConnectAccepted {
@@ -193,10 +161,10 @@ async fn api_connect(
             }),
         )
             .into_response(),
-        Err(err) if err.to_string().contains("progress") => api_error(
+        Err(err) if err.to_string().contains("in_progress") => api_error(
             StatusCode::CONFLICT,
             "busy",
-            "another network operation is already in progress",
+            "another connection attempt is in progress",
         ),
         Err(err) => api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -206,73 +174,35 @@ async fn api_connect(
     }
 }
 
+async fn api_access(State(state): State<Arc<AppState>>) -> Response {
+    match state.access.entries().await {
+        Ok(entries) => (StatusCode::OK, Json(AccessResponse { access: entries })).into_response(),
+        Err(err) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "access_unavailable",
+            &err.to_string(),
+        ),
+    }
+}
+
 fn api_error(status: StatusCode, code: &str, message: &str) -> Response {
     (
         status,
-        Json(serde_json::json!({
-            "schema_version": SCHEMA_VERSION,
-            "error": code,
-            "message": message,
-        })),
+        Json(serde_json::json!({ "error": code, "message": message })),
     )
         .into_response()
 }
 
-async fn api_qr(Query(params): Query<HashMap<String, String>>) -> Response {
-    let Some(url) = params.get("url").filter(|value| !value.trim().is_empty()) else {
-        return api_error(StatusCode::BAD_REQUEST, "missing_url", "missing url");
-    };
-    let code = match QrCode::new(url.as_bytes()) {
-        Ok(code) => code,
-        Err(err) => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_url",
-                &format!("failed to encode QR: {err}"),
-            );
-        }
-    };
-    let image = code
-        .render::<svg::Color>()
-        .min_dimensions(192, 192)
-        .dark_color(svg::Color("#0f1720"))
-        .light_color(svg::Color("#ffffff"))
-        .build();
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(boxed(Body::from(image)))
-        .unwrap_or_else(|_| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "qr_failed",
-                "QR response failed",
-            )
-        })
+async fn captive_portal() -> impl IntoResponse {
+    (StatusCode::NO_CONTENT, "")
 }
 
-async fn handle_captive_portal() -> impl IntoResponse {
-    redirect_to_root()
-}
-
-fn redirect_to_root() -> Response {
-    Response::builder()
-        .status(StatusCode::TEMPORARY_REDIRECT)
-        .header(header::LOCATION, "/")
-        .body(boxed(Body::empty()))
-        .unwrap_or_else(|_| (StatusCode::TEMPORARY_REDIRECT, "").into_response())
-}
-
-async fn serve_static_asset(State(state): State<Arc<AppState>>, uri: Uri) -> impl IntoResponse {
-    if is_captive_portal_path(uri.path()) {
-        return redirect_to_root();
-    }
+async fn static_asset(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let path = match uri.path().trim_start_matches('/') {
         "" => "index.html",
-        path => path,
+        value => value,
     };
-    match state.ui_provider.get_asset(path).await {
+    match state.ui.get_asset(path).await {
         Ok((data, mime)) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime)
@@ -280,44 +210,113 @@ async fn serve_static_asset(State(state): State<Arc<AppState>>, uri: Uri) -> imp
             .unwrap_or_else(|_| {
                 api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "asset_failed",
+                    "response_failed",
                     "failed to build asset response",
                 )
             }),
-        Err(err) => {
-            tracing::warn!("asset not found {path}: {err}");
-            (StatusCode::NOT_FOUND, "Not Found").into_response()
-        }
+        Err(_) => (StatusCode::NOT_FOUND, "Not Found").into_response(),
     }
-}
-
-fn is_captive_portal_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/generate_204"
-            | "/gen_204"
-            | "/hotspot-detect.html"
-            | "/library/test/success.html"
-            | "/connecttest.txt"
-            | "/ncsi.txt"
-            | "/redirect"
-            | "/success.txt"
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::AccessContext;
+    use crate::adapter::{ProvisioningPlan, WifiMode};
+    use crate::backend::{BackendPreparation, ConnectedInfo, RunningAp, WifiBackend};
+    use crate::network::start_network_actor;
+    use crate::networks::{KnownNetworks, NetworkStore};
+    use crate::status::AdapterStatus;
+    use crate::structs::Network;
+    use crate::{Error, Result};
+    use async_trait::async_trait;
 
-    #[test]
-    fn v2_errors_publish_schema_version() {
-        let response = api_error(StatusCode::CONFLICT, "busy", "busy");
-        assert_eq!(response.status(), StatusCode::CONFLICT);
+    struct OfflineBackend;
+
+    #[async_trait]
+    impl WifiBackend for OfflineBackend {
+        async fn prepare(&self) -> Result<BackendPreparation> {
+            Err(Error::System("wlan0 is absent".to_string()))
+        }
+        async fn scan(&self) -> Result<Vec<Network>> {
+            Err(Error::Network("offline".to_string()))
+        }
+        async fn start_provisioning(&self, _plan: &ProvisioningPlan) -> Result<RunningAp> {
+            Err(Error::Network("offline".to_string()))
+        }
+        async fn stop_provisioning(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn connect(
+            &self,
+            _request: &ConnectionRequest,
+            _from: WifiMode,
+        ) -> Result<ConnectedInfo> {
+            Err(Error::Network("offline".to_string()))
+        }
+        async fn station_connected(&self) -> Result<bool> {
+            Ok(false)
+        }
+        async fn interface_addresses(
+            &self,
+            _interfaces: &[String],
+        ) -> Result<Vec<(String, String)>> {
+            Ok(Vec::new())
+        }
+        async fn shutdown(&self) {}
     }
 
     #[test]
-    fn captive_portal_paths_remain_available_without_wlan() {
-        assert!(is_captive_portal_path("/hotspot-detect.html"));
-        assert!(!is_captive_portal_path("/api/v2/overview"));
+    fn tdm_error_has_stable_public_code() {
+        let response = api_error(
+            StatusCode::CONFLICT,
+            "scan_unavailable_in_tdm",
+            "unavailable",
+        );
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn web_lifecycle_does_not_require_wifi_interface() {
+        let mut config = AppConfig::load_from_str(include_str!("../configs.toml")).expect("config");
+        config.web.bind_addr = Some("127.0.0.1:0".to_string());
+        config.paths.run_dir =
+            std::env::temp_dir().join(format!("wlan0-web-offline-{}", std::process::id()));
+        let config = Arc::new(config);
+        let adapter = crate::selected_adapter();
+        let status = StatusPublisher::new(
+            config.status_path(),
+            AdapterStatus::new(adapter.metadata(), adapter.capabilities()),
+        )
+        .await
+        .expect("status");
+        let backend: Arc<dyn WifiBackend> = Arc::new(OfflineBackend);
+        let network = start_network_actor(
+            config.clone(),
+            adapter,
+            backend.clone(),
+            status.clone(),
+            KnownNetworks::default(),
+            NetworkStore::new(config.networks_path()),
+        );
+        let access = Arc::new(AccessRegistry::core(AccessContext {
+            config: config.clone(),
+            status: status.clone(),
+            backend,
+        }));
+        match WebServer::start(&config, status, network.clone(), access).await {
+            Ok(server) => server.stop().await.expect("stop web server"),
+            Err(err)
+                if err.chain().any(|source| {
+                    source
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.raw_os_error() == Some(1))
+                }) =>
+            {
+                // 部分受限测试沙箱禁止创建监听 socket；路由和生命周期构造已执行到 bind。
+            }
+            Err(err) => panic!("web server should bind without wlan0: {err}"),
+        }
+        network.shutdown().await;
     }
 }

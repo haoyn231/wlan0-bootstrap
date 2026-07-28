@@ -19,10 +19,12 @@ jobs:
       matrix:
         include:
           - target: armv7-unknown-linux-musleabihf
-            asset_suffix: armv7-musleabihf
+            feature: wifi-rtl8723bs
+            asset_suffix: rtl8723bs-armv7-musleabihf
             env_rustflags: "-C target-feature=+crt-static"
           - target: aarch64-unknown-linux-musl
-            asset_suffix: aarch64-musl
+            feature: wifi-ap6256
+            asset_suffix: ap6256-aarch64-musl
             env_rustflags: "-C target-feature=+crt-static"
 
     steps:
@@ -50,7 +52,7 @@ jobs:
         env:
           PROGRAM_NAME: "wlan0-bootstrap"
         run: |
-          BUILD_COMMAND="cross build --target=${{ matrix.target }} --release"
+          BUILD_COMMAND="cross build --target=${{ matrix.target }} --release --features=${{ matrix.feature }}"
           echo "Running: $BUILD_COMMAND"
           $BUILD_COMMAND
           

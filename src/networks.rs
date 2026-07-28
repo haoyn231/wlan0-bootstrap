@@ -56,6 +56,21 @@ impl NetworkStore {
 }
 
 impl KnownNetworks {
+    pub fn enabled(&self) -> Vec<&KnownNetwork> {
+        let mut candidates = self
+            .networks
+            .iter()
+            .filter(|network| !network.disabled)
+            .collect::<Vec<_>>();
+        candidates.sort_by(|left, right| {
+            right
+                .priority
+                .cmp(&left.priority)
+                .then_with(|| right.last_connected_at.cmp(&left.last_connected_at))
+        });
+        candidates
+    }
+
     pub fn candidates_for_scan<'a>(
         &'a self,
         scanned: &'a [crate::structs::Network],
@@ -222,5 +237,15 @@ mod tests {
         assert_eq!(known.networks[0].psk, "new");
         assert_eq!(known.networks[0].security, "wpa-psk");
         assert!(!known.networks[0].disabled);
+    }
+
+    #[test]
+    fn enabled_candidates_do_not_depend_on_scan_results() {
+        let mut known = KnownNetworks::default();
+        known.upsert_success(&ConnectionRequest {
+            ssid: "Home".to_string(),
+            password: "secret".to_string(),
+        });
+        assert_eq!(known.enabled()[0].ssid, "Home");
     }
 }

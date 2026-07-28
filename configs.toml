@@ -1,7 +1,5 @@
 # Default config for wlan0-bootstrap.
-# The production image installs this template into
-# /usr/share/wlan0-bootstrap/defaults/config.toml. The init script copies it to
-# /userdata/wlan0-bootstrap/config.toml only when the runtime config is missing.
+# Buildroot installs this as /etc/wlan0-bootstrap/config.toml.
 
 [interface]
 name = "wlan0"
@@ -10,7 +8,7 @@ ethernet = ["eth0"]
 usb = ["usb0"]
 
 [paths]
-data_dir = "/userdata/wlan0-bootstrap"
+data_dir = "/data/wlan0-bootstrap"
 run_dir = "/run/wlan0-bootstrap"
 wpa_config = "/run/wlan0-bootstrap/wpa_supplicant.conf"
 wpa_ctrl = "/run/wpa_supplicant"
@@ -29,29 +27,8 @@ wpa_key_mgmt = "WPA-PSK"
 wpa_pairwise = "CCMP"
 rsn_pairwise = "CCMP"
 
-[business_ap]
-ssid = "wlan0-business"
-password = "12345678"
-gateway_cidr = "192.168.5.1/24"
-dhcp_range = "192.168.5.100,192.168.5.200,12h"
-hw_mode = "g"
-channel = 6
-wpa = 2
-wpa_key_mgmt = "WPA-PSK"
-wpa_pairwise = "CCMP"
-rsn_pairwise = "CCMP"
-
-[network_policy]
-sta_enabled = true
-business_ap_enabled = false
-provision_on_sta_failure = true
-allow_provisioning_tdm_fallback = true
-lease_max_ttl_seconds = 3600
-observer_interval_seconds = 5
-interface_priority = ["business_ap", "provisioning_ap", "ethernet", "usb", "station"]
-
-[control]
-group = "root"
+[wifi]
+prefer_concurrent = true
 
 [web]
 bind_addr = "0.0.0.0:80"
@@ -61,10 +38,8 @@ scan_seconds = 10
 connect_seconds = 30
 dhcp_seconds = 20
 provisioning_idle_seconds = 600
-
-[provisioning]
-concurrent_ap_sta_enabled = true
 retain_ap_after_connected_seconds = 90
+interface_retry_seconds = 5
 
 [commands]
 wpa_supplicant = "wpa_supplicant"
@@ -82,61 +57,3 @@ wpa_update_config = false
 [platform]
 auto_driver_quirks = true
 ap_mode_reset_delay_ms = 600
-
-[discovery]
-mdns_enabled = true
-hostname_prefix = "wlan-bootstrap"
-hostname = ""
-# Optional manual suffix shared by Soft AP SSID and mDNS hostname.
-# Empty means no suffix, for example wlan0-bootstrap and wlan-bootstrap.local.
-device_id = ""
-http_service_enabled = true
-http_service_type = "_http._tcp.local."
-http_service_name = "wlan bootstrap"
-
-[[services]]
-id = "camera"
-name = "相机服务"
-port = 1080
-path = "/"
-primary = true
-
-[services.health]
-kind = "tcp"
-path = "/health"
-method = "GET"
-success_status_min = 200
-success_status_max = 399
-interval_seconds = 10
-timeout_ms = 2000
-
-[[services]]
-id = "ego-upload"
-name = "上传录制数据"
-port = 8000
-path = "/"
-query = "token={device_token}"
-
-[services.health]
-kind = "http"
-path = "/health"
-method = "GET"
-success_status_min = 200
-success_status_max = 399
-interval_seconds = 10
-timeout_ms = 2000
-
-[[services]]
-id = "device-ota"
-name = "OTA 管理界面"
-port = 18081
-path = "/ui/"
-
-[services.health]
-kind = "http"
-path = "/ui/"
-method = "GET"
-success_status_min = 200
-success_status_max = 399
-interval_seconds = 10
-timeout_ms = 2000

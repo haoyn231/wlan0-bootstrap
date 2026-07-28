@@ -1,0 +1,27 @@
+config BR2_PACKAGE_WLAN0_BOOTSTRAP
+	bool "wlan0-bootstrap"
+	select BR2_PACKAGE_HOSTAPD
+	select BR2_PACKAGE_WPA_SUPPLICANT
+	select BR2_PACKAGE_DNSMASQ
+	select BR2_PACKAGE_IPROUTE2
+	select BR2_PACKAGE_IW
+	help
+	  Lightweight single-radio Wi-Fi bootstrap daemon.
+
+if BR2_PACKAGE_WLAN0_BOOTSTRAP
+
+choice
+	prompt "Wi-Fi adapter"
+	help
+	  Select exactly one adapter implementation. Runtime adapter switching is
+	  intentionally unsupported.
+
+config BR2_PACKAGE_WLAN0_BOOTSTRAP_WIFI_RTL8723BS
+	bool "RTL8723BS (single-interface TDM)"
+
+config BR2_PACKAGE_WLAN0_BOOTSTRAP_WIFI_AP6256
+	bool "AP6256 (AP+STA with TDM fallback)"
+
+endchoice
+
+endif

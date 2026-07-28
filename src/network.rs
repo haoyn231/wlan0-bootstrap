@@ -1,956 +1,719 @@
-use crate::backend::{ConnectedInfo, WpaCtrlBackend};
+use crate::adapter::{ProvisioningPlan, WifiAdapter, WifiMode};
+use crate::backend::WifiBackend;
 use crate::config::AppConfig;
 use crate::networks::{KnownNetworks, NetworkStore};
-use crate::persistence::atomic_write_private;
-use crate::status::{
-    unix_timestamp, ApObservedState, ApRole, ErrorReason, NetworkDesiredState, ProvisioningMode,
-    ProvisioningState, StaLeaseStatus, StationState, StatusError, StatusPublisher, WifiState,
-};
+use crate::status::{StatusPublisher, WifiState};
 use crate::structs::{ConnectionRequest, Network};
-use anyhow::{anyhow, Context, Result};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use crate::{Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::fs;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::{interval, Duration, MissedTickBehavior};
+use tokio::time::{Duration, MissedTickBehavior};
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
-pub enum NetworkRequest {
-    Status,
-    SetBusinessAp { enabled: bool, persist: bool },
-    SetSta { enabled: bool, persist: bool },
-    StartProvisioning,
-    StopProvisioning,
-    Scan,
-    Connect { ssid: String, password: String },
-    LeaseAcquire { purpose: String, ttl_seconds: u64 },
-    LeaseRenew { lease_id: String, ttl_seconds: u64 },
-    LeaseRelease { lease_id: String },
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum NetworkResponse {
-    Status {
-        snapshot: Box<crate::status::StatusSnapshot>,
-    },
-    Accepted,
-    Scan {
-        networks: Vec<Network>,
-    },
-    Lease {
-        lease: StaLeaseStatus,
-    },
-    Released {
-        lease_id: String,
-    },
-}
-
-enum ActorCommand {
-    InitializeBackend,
-    Request {
-        request: NetworkRequest,
-        reply: oneshot::Sender<std::result::Result<NetworkResponse, String>>,
-        release_busy: bool,
-    },
-    FireAndForget {
-        request: NetworkRequest,
-        release_busy: bool,
-    },
-    BackendInitialized(std::result::Result<(), String>),
+enum Command {
+    Initialize,
+    BackendPrepared(Box<Result<crate::backend::BackendPreparation>>),
+    Scan(oneshot::Sender<Result<Vec<Network>>>),
+    Connect(ConnectionRequest),
+    ProvisioningExpired(u64),
+    StopRetainedAp(u64),
+    Observe,
     Shutdown(oneshot::Sender<()>),
 }
 
 #[derive(Clone)]
 pub struct NetworkHandle {
-    tx: mpsc::Sender<ActorCommand>,
-    operation_busy: Arc<AtomicBool>,
-    backend_ready: Arc<AtomicBool>,
-    backend: Arc<WpaCtrlBackend>,
+    tx: mpsc::Sender<Command>,
+    connect_busy: Arc<AtomicBool>,
+    status: Arc<StatusPublisher>,
 }
 
 impl NetworkHandle {
-    pub async fn request(&self, request: NetworkRequest) -> Result<NetworkResponse> {
-        let (reply_tx, reply_rx) = oneshot::channel();
+    pub async fn initialize(&self) -> Result<()> {
         self.tx
-            .send(ActorCommand::Request {
-                request,
-                reply: reply_tx,
-                release_busy: false,
-            })
+            .send(Command::Initialize)
             .await
-            .context("network actor stopped")?;
-        reply_rx
-            .await
-            .context("network actor dropped response")?
-            .map_err(anyhow::Error::msg)
+            .map_err(|_| Error::Network("network actor stopped".to_string()))
     }
 
-    pub fn try_connect(&self, request: ConnectionRequest) -> Result<()> {
-        self.try_submit(NetworkRequest::Connect {
-            ssid: request.ssid,
-            password: request.password,
-        })
+    pub async fn scan(&self) -> Result<Vec<Network>> {
+        let (reply, receiver) = oneshot::channel();
+        self.tx
+            .send(Command::Scan(reply))
+            .await
+            .map_err(|_| Error::Network("network actor stopped".to_string()))?;
+        receiver
+            .await
+            .map_err(|_| Error::Network("network actor dropped scan response".to_string()))?
     }
 
-    pub async fn refresh_scan(&self) -> Result<Vec<Network>> {
+    pub fn connect(&self, request: ConnectionRequest) -> Result<()> {
         if self
-            .operation_busy
+            .connect_busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err(anyhow!("network operation already in progress"));
+            return Err(Error::Network("connection_in_progress".to_string()));
         }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(ActorCommand::Request {
-                request: NetworkRequest::Scan,
-                reply: reply_tx,
-                release_busy: true,
-            })
-            .await
-            .is_err()
-        {
-            self.operation_busy.store(false, Ordering::Release);
-            return Err(anyhow!("network actor stopped"));
-        }
-        let response = reply_rx
-            .await
-            .context("network actor dropped response")?
-            .map_err(anyhow::Error::msg)?;
-        match response {
-            NetworkResponse::Scan { networks } => Ok(networks),
-            _ => Err(anyhow!("unexpected network actor response")),
-        }
-    }
-
-    pub async fn cached_networks(&self) -> Vec<Network> {
-        self.backend.cached_networks().await
-    }
-
-    pub async fn shutdown(&self) {
-        let (done_tx, done_rx) = oneshot::channel();
-        if self.tx.send(ActorCommand::Shutdown(done_tx)).await.is_ok() {
-            let _ = done_rx.await;
-        }
-    }
-
-    pub async fn initialize_backend(&self) -> Result<()> {
-        self.tx
-            .send(ActorCommand::InitializeBackend)
-            .await
-            .context("network actor stopped")
-    }
-
-    fn try_submit(&self, request: NetworkRequest) -> Result<()> {
-        if !self.backend_ready.load(Ordering::Acquire) {
-            return Err(anyhow!("Wi-Fi backend is unavailable"));
-        }
-        if self
-            .operation_busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(anyhow!("network operation already in progress"));
-        }
-        if self
-            .tx
-            .try_send(ActorCommand::FireAndForget {
-                request,
-                release_busy: true,
-            })
-            .is_err()
-        {
-            self.operation_busy.store(false, Ordering::Release);
-            return Err(anyhow!("network command queue is unavailable"));
+        if self.tx.try_send(Command::Connect(request)).is_err() {
+            self.connect_busy.store(false, Ordering::Release);
+            return Err(Error::Network(
+                "network command queue unavailable".to_string(),
+            ));
         }
         Ok(())
     }
-}
 
-pub struct DesiredStateStore {
-    path: PathBuf,
-}
-
-impl DesiredStateStore {
-    pub fn new(path: PathBuf) -> Self {
-        Self { path }
+    pub async fn cached_networks(&self) -> Vec<Network> {
+        self.status.snapshot().await.networks
     }
 
-    pub async fn load_or_default(&self, config: &AppConfig) -> Result<NetworkDesiredState> {
-        match fs::read(&self.path).await {
-            Ok(bytes) => {
-                let persisted: PersistedDesiredState = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("failed to parse {}", self.path.display()))?;
-                if persisted.schema_version != 2 {
-                    return Err(anyhow!(
-                        "unsupported desired-state schema {}",
-                        persisted.schema_version
-                    ));
-                }
-                Ok(persisted.desired)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let desired = NetworkDesiredState {
-                    business_ap_enabled: config.network_policy.business_ap_enabled,
-                    sta_enabled: config.network_policy.sta_enabled,
-                };
-                self.save(&desired).await?;
-                Ok(desired)
-            }
-            Err(err) => Err(err).with_context(|| format!("failed to read {}", self.path.display())),
+    pub async fn shutdown(&self) {
+        let (reply, receiver) = oneshot::channel();
+        if self.tx.send(Command::Shutdown(reply)).await.is_ok() {
+            let _ = receiver.await;
         }
     }
-
-    async fn save(&self, desired: &NetworkDesiredState) -> Result<()> {
-        let persisted = PersistedDesiredState {
-            schema_version: 2,
-            desired: desired.clone(),
-        };
-        let bytes = serde_json::to_vec_pretty(&persisted)
-            .context("failed to serialize desired network state")?;
-        atomic_write_private(&self.path, &bytes).await
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct PersistedDesiredState {
-    schema_version: u8,
-    desired: NetworkDesiredState,
-}
-
-#[derive(Debug, Clone)]
-struct StaLease {
-    status: StaLeaseStatus,
-}
-
-struct NetworkActor {
-    config: Arc<AppConfig>,
-    status: Arc<StatusPublisher>,
-    backend: Arc<WpaCtrlBackend>,
-    known_networks: KnownNetworks,
-    network_store: NetworkStore,
-    desired_store: DesiredStateStore,
-    desired: NetworkDesiredState,
-    runtime_sta_override: Option<bool>,
-    runtime_business_ap_override: Option<bool>,
-    leases: BTreeMap<String, StaLease>,
-    next_lease: u64,
-    provisioning_generation: u64,
-    backend_initialization_requested: bool,
-    backend_initializing: bool,
-    backend_ready: bool,
-    rx: mpsc::Receiver<ActorCommand>,
-    tx: mpsc::Sender<ActorCommand>,
-    operation_busy: Arc<AtomicBool>,
-    shared_backend_ready: Arc<AtomicBool>,
 }
 
 pub fn start_network_actor(
     config: Arc<AppConfig>,
+    adapter: Arc<dyn WifiAdapter>,
+    backend: Arc<dyn WifiBackend>,
     status: Arc<StatusPublisher>,
-    backend: Arc<WpaCtrlBackend>,
     known_networks: KnownNetworks,
-    network_store: NetworkStore,
-    desired_store: DesiredStateStore,
-    desired: NetworkDesiredState,
+    store: NetworkStore,
 ) -> NetworkHandle {
     let (tx, rx) = mpsc::channel(32);
-    let operation_busy = Arc::new(AtomicBool::new(false));
-    let backend_ready = Arc::new(AtomicBool::new(false));
+    let connect_busy = Arc::new(AtomicBool::new(false));
     let actor = NetworkActor {
         config,
+        adapter,
+        backend,
         status: status.clone(),
-        backend: backend.clone(),
         known_networks,
-        network_store,
-        desired_store,
-        desired,
-        runtime_sta_override: None,
-        runtime_business_ap_override: None,
-        leases: BTreeMap::new(),
-        next_lease: 1,
-        provisioning_generation: 0,
-        backend_initialization_requested: false,
-        backend_initializing: false,
-        backend_ready: false,
-        rx,
+        store,
         tx: tx.clone(),
-        operation_busy: operation_busy.clone(),
-        shared_backend_ready: backend_ready.clone(),
+        rx,
+        connect_busy: connect_busy.clone(),
+        initialization_requested: false,
+        initializing: false,
+        ready: false,
+        provisioning_generation: 0,
     };
     tokio::spawn(actor.run());
     NetworkHandle {
         tx,
-        operation_busy,
-        backend_ready,
-        backend,
+        connect_busy,
+        status,
     }
+}
+
+struct NetworkActor {
+    config: Arc<AppConfig>,
+    adapter: Arc<dyn WifiAdapter>,
+    backend: Arc<dyn WifiBackend>,
+    status: Arc<StatusPublisher>,
+    known_networks: KnownNetworks,
+    store: NetworkStore,
+    tx: mpsc::Sender<Command>,
+    rx: mpsc::Receiver<Command>,
+    connect_busy: Arc<AtomicBool>,
+    initialization_requested: bool,
+    initializing: bool,
+    ready: bool,
+    provisioning_generation: u64,
 }
 
 impl NetworkActor {
     async fn run(mut self) {
-        let mut lease_tick = interval(Duration::from_secs(1));
-        lease_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut network_tick = interval(Duration::from_secs(10));
-        network_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut backend_retry_tick = interval(Duration::from_secs(
-            self.config.network_policy.observer_interval_seconds.max(1),
+        let mut retry = tokio::time::interval(Duration::from_secs(
+            self.config.timeouts.interface_retry_seconds,
         ));
-        backend_retry_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut observe = tokio::time::interval(Duration::from_secs(10));
+        observe.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = lease_tick.tick() => self.expire_leases().await,
-                _ = network_tick.tick() => self.observe_station().await,
-                _ = backend_retry_tick.tick() => self.start_backend_initialization().await,
+                _ = retry.tick() => self.start_initialization(),
+                _ = observe.tick() => { let _ = self.tx.try_send(Command::Observe); },
                 command = self.rx.recv() => {
                     let Some(command) = command else { break; };
-                    if self.handle_command(command).await { break; }
+                    if self.handle(command).await { break; }
                 }
             }
         }
     }
 
-    async fn handle_command(&mut self, command: ActorCommand) -> bool {
+    async fn handle(&mut self, command: Command) -> bool {
         match command {
-            ActorCommand::InitializeBackend => {
-                // main 在 Web、状态、访问观察和控制 socket 都就绪后才发送此命令。
-                self.backend_initialization_requested = true;
-                self.start_backend_initialization().await;
-                false
+            Command::Initialize => {
+                self.initialization_requested = true;
+                self.start_initialization();
             }
-            ActorCommand::BackendInitialized(result) => {
-                self.handle_backend_initialized(result).await;
-                false
+            Command::BackendPrepared(result) => self.finish_initialization(*result).await,
+            Command::Scan(reply) => {
+                let _ = reply.send(self.refresh_scan().await);
             }
-            ActorCommand::Request {
-                request,
-                reply,
-                release_busy,
-            } => {
-                let result = self
-                    .handle_request(request)
-                    .await
-                    .map_err(|err| err.to_string());
-                let _ = reply.send(result);
-                if release_busy {
-                    self.operation_busy.store(false, Ordering::Release);
+            Command::Connect(request) => {
+                if let Err(err) = self.connect(request).await {
+                    tracing::warn!("provisioning connection failed: {err}");
                 }
-                false
+                self.connect_busy.store(false, Ordering::Release);
             }
-            ActorCommand::FireAndForget {
-                request,
-                release_busy,
-            } => {
-                if let Err(err) = self.handle_request(request).await {
-                    tracing::warn!("asynchronous network command failed: {err}");
+            Command::ProvisioningExpired(generation) => {
+                if generation == self.provisioning_generation
+                    && self.status.snapshot().await.provisioning.active
+                {
+                    let _ = self.backend.stop_provisioning().await;
+                    let _ = self.status.finish_provisioning(false).await;
+                    self.bootstrap().await;
                 }
-                if release_busy {
-                    self.operation_busy.store(false, Ordering::Release);
-                }
-                false
             }
-            ActorCommand::Shutdown(done) => {
-                let _ = self.backend.stop_active_ap().await;
-                let _ = done.send(());
-                true
+            Command::StopRetainedAp(generation) => {
+                if generation == self.provisioning_generation {
+                    let _ = self.backend.stop_provisioning().await;
+                    let _ = self.status.finish_provisioning(false).await;
+                    let snapshot = self.status.snapshot().await;
+                    let _ = self
+                        .status
+                        .set_state(
+                            WifiState::Connected,
+                            WifiMode::Station,
+                            snapshot.ssid,
+                            snapshot.address,
+                        )
+                        .await;
+                }
+            }
+            Command::Observe => self.observe_station().await,
+            Command::Shutdown(reply) => {
+                let _ = self
+                    .status
+                    .set_state(WifiState::ShuttingDown, WifiMode::Down, None, None)
+                    .await;
+                self.backend.shutdown().await;
+                let _ = reply.send(());
+                return true;
             }
         }
+        false
     }
 
-    async fn start_backend_initialization(&mut self) {
-        if !should_initialize_backend(
-            self.backend_initialization_requested,
-            self.backend_ready,
-            self.backend_initializing,
-        ) {
+    fn start_initialization(&mut self) {
+        if !self.initialization_requested || self.ready || self.initializing {
             return;
         }
-
-        self.backend_initializing = true;
-        let _ = self.status.set_backend_initializing().await;
-        // preflight 放在独立任务中，接口缺失不会阻塞 actor 的状态查询。
-        // 初次失败后由 actor 定时重试，使异步加载的 Wi-Fi 驱动可以热恢复。
+        self.initializing = true;
         let backend = self.backend.clone();
-        let init_tx = self.tx.clone();
+        let sender = self.tx.clone();
+        // 网卡可能晚于 daemon 出现；初始化任务与重试 tick 通过 initializing 标志保证不重叠。
         tokio::spawn(async move {
-            let result = backend.prepare().await.map_err(|err| err.to_string());
-            let _ = init_tx.send(ActorCommand::BackendInitialized(result)).await;
+            let result = backend.prepare().await;
+            let _ = sender
+                .send(Command::BackendPrepared(Box::new(result)))
+                .await;
         });
     }
 
-    async fn handle_backend_initialized(&mut self, result: std::result::Result<(), String>) {
-        self.backend_initializing = false;
+    async fn finish_initialization(&mut self, result: Result<crate::backend::BackendPreparation>) {
+        self.initializing = false;
         match result {
-            Ok(()) => {
-                self.backend_ready = true;
-                self.shared_backend_ready.store(true, Ordering::Release);
-                let _ = self.status.set_backend_available().await;
-                if let Err(err) = self.reconcile_startup().await {
-                    tracing::warn!("initial network reconciliation failed: {err}");
-                }
+            Ok(prepared) => {
+                self.ready = true;
+                let _ = self
+                    .status
+                    .set_prepared(prepared.profile, prepared.adapter_match)
+                    .await;
+                self.bootstrap().await;
             }
-            Err(message) => {
-                let reason = classify_backend_error(&message);
-                let _ = self.status.set_backend_error(reason, message).await;
-            }
-        }
-    }
-
-    async fn handle_request(&mut self, request: NetworkRequest) -> Result<NetworkResponse> {
-        if matches!(request, NetworkRequest::Status) {
-            return Ok(NetworkResponse::Status {
-                snapshot: Box::new(self.status.snapshot().await),
-            });
-        }
-        match request {
-            NetworkRequest::Status => Ok(NetworkResponse::Status {
-                snapshot: Box::new(self.status.snapshot().await),
-            }),
-            NetworkRequest::SetBusinessAp { enabled, persist } => {
-                self.set_business_ap(enabled, persist).await?;
-                Ok(NetworkResponse::Accepted)
-            }
-            NetworkRequest::SetSta { enabled, persist } => {
-                self.set_sta(enabled, persist).await?;
-                Ok(NetworkResponse::Accepted)
-            }
-            NetworkRequest::StartProvisioning => {
-                self.require_backend()?;
-                self.start_provisioning().await?;
-                Ok(NetworkResponse::Accepted)
-            }
-            NetworkRequest::StopProvisioning => {
-                self.require_backend()?;
-                self.stop_provisioning().await?;
-                Ok(NetworkResponse::Accepted)
-            }
-            NetworkRequest::Scan => {
-                self.require_backend()?;
-                Ok(NetworkResponse::Scan {
-                    networks: self.scan().await?,
-                })
-            }
-            NetworkRequest::Connect { ssid, password } => {
-                self.require_backend()?;
-                self.connect(ConnectionRequest { ssid, password }).await?;
-                Ok(NetworkResponse::Accepted)
-            }
-            NetworkRequest::LeaseAcquire {
-                purpose,
-                ttl_seconds,
-            } => Ok(NetworkResponse::Lease {
-                lease: self.acquire_lease(purpose, ttl_seconds).await?,
-            }),
-            NetworkRequest::LeaseRenew {
-                lease_id,
-                ttl_seconds,
-            } => Ok(NetworkResponse::Lease {
-                lease: self.renew_lease(&lease_id, ttl_seconds).await?,
-            }),
-            NetworkRequest::LeaseRelease { lease_id } => {
-                self.release_lease(&lease_id).await?;
-                Ok(NetworkResponse::Released { lease_id })
+            Err(err) => {
+                let code = if err.to_string().contains("interface") {
+                    "interface_missing"
+                } else {
+                    "backend_unavailable"
+                };
+                let _ = self.status.set_error(code, err.to_string()).await;
             }
         }
     }
 
-    async fn reconcile_startup(&mut self) -> Result<()> {
-        if self.effective_business_ap() {
-            self.start_business_ap_observed().await?;
+    async fn bootstrap(&mut self) {
+        if !self.ready {
+            return;
         }
-        if self.effective_sta() {
-            if let Err(err) = self.connect_known_networks().await {
-                tracing::warn!("persistent STA connection failed: {err}");
-                if self.config.network_policy.provision_on_sta_failure {
-                    self.start_provisioning().await?;
-                }
+        let _ = self
+            .status
+            .set_state(WifiState::Scanning, WifiMode::Station, None, None)
+            .await;
+        let scanned = match self.backend.scan().await {
+            Ok(networks) => {
+                let _ = self.status.set_networks(networks.clone()).await;
+                networks
             }
+            Err(err) => {
+                tracing::warn!("startup scan failed: {err}");
+                Vec::new()
+            }
+        };
+        let candidates = if scanned.is_empty() {
+            // bcmdhd 冷启动扫描偶尔在超时窗口内仍为空；此时让 wpa_supplicant
+            // 验证已保存网络，避免一次瞬时空扫描直接把设备送回配网 AP。
+            self.known_networks.enabled()
         } else {
-            self.status.clear_station(true).await?;
+            self.known_networks.candidates_for_scan(&scanned)
         }
-        Ok(())
-    }
-
-    async fn set_business_ap(&mut self, enabled: bool, persist: bool) -> Result<()> {
-        if persist {
-            self.desired.business_ap_enabled = enabled;
-            self.runtime_business_ap_override = None;
-            self.desired_store.save(&self.desired).await?;
-            self.status
-                .set_network_desired(self.desired.clone())
-                .await?;
-        } else {
-            self.runtime_business_ap_override = Some(enabled);
-        }
-
-        if self.status.snapshot().await.provisioning.active {
-            return Ok(());
-        }
-        if !self.backend_ready {
-            return Ok(());
-        }
-        if enabled {
-            self.start_business_ap_observed().await
-        } else {
-            self.stop_ap_if_role(ApRole::Business).await
-        }
-    }
-
-    async fn set_sta(&mut self, enabled: bool, persist: bool) -> Result<()> {
-        let was_effective = self.effective_sta();
-        if persist {
-            self.desired.sta_enabled = enabled;
-            self.runtime_sta_override = None;
-            self.desired_store.save(&self.desired).await?;
-            self.status
-                .set_network_desired(self.desired.clone())
-                .await?;
-        } else {
-            self.runtime_sta_override = Some(enabled);
-        }
-        let is_effective = self.effective_sta();
-        if !self.backend_ready {
-            return Ok(());
-        }
-        if !was_effective && is_effective {
-            // 业务 AP 受到保护：连接失败只返回错误，不会切换或关闭 AP profile。
-            self.connect_known_networks().await?;
-        } else if was_effective && !is_effective {
-            self.backend.stop_station().await?;
-        }
-        Ok(())
-    }
-
-    async fn scan(&self) -> Result<Vec<Network>> {
-        if self.status.snapshot().await.provisioning.active {
-            self.backend.refresh_scan_cache_from_provisioning().await
-        } else {
-            self.backend.scan().await
-        }
-    }
-
-    async fn connect_known_networks(&mut self) -> Result<ConnectedInfo> {
-        let scanned = self.backend.scan().await.unwrap_or_else(|err| {
-            tracing::warn!("scan failed while connecting known networks: {err}");
-            Vec::new()
-        });
-        let candidates = self
-            .known_networks
-            .candidates_for_scan(&scanned)
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>();
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
         for known in candidates {
-            match self.backend.connect_known(&known).await {
-                Ok(info) => {
-                    self.known_networks.upsert_success(&ConnectionRequest {
-                        ssid: known.ssid,
-                        password: known.psk,
-                    });
-                    self.network_store.save(&self.known_networks).await?;
-                    return Ok(info);
+            let request = ConnectionRequest {
+                ssid: known.ssid,
+                password: known.psk,
+            };
+            let _ = self
+                .status
+                .set_state(
+                    WifiState::Connecting,
+                    WifiMode::Station,
+                    Some(request.ssid.clone()),
+                    None,
+                )
+                .await;
+            if let Ok(info) = self.backend.connect(&request, WifiMode::Station).await {
+                self.known_networks.upsert_success(&request);
+                if let Err(err) = self.store.save(&self.known_networks).await {
+                    tracing::warn!("failed to persist known network: {err}");
                 }
-                Err(err) => tracing::warn!("known network connection failed: {err}"),
+                let _ = self
+                    .status
+                    .set_state(
+                        WifiState::Connected,
+                        WifiMode::Station,
+                        Some(info.ssid),
+                        Some(info.address),
+                    )
+                    .await;
+                return;
             }
         }
+        if let Err(err) = self.start_provisioning(None).await {
+            let _ = self
+                .status
+                .set_error("ap_start_failed", err.to_string())
+                .await;
+        }
+    }
+
+    async fn start_provisioning(&mut self, forced_degradation: Option<String>) -> Result<()> {
+        self.provisioning_generation = self.provisioning_generation.wrapping_add(1);
+        let generation = self.provisioning_generation;
+        let preferred = self.adapter.provisioning_plan(&self.config.wifi);
+        let (plan, running, degraded, reason) = if let Some(reason) = forced_degradation {
+            let plan = ProvisioningPlan::TdmPrimaryInterface;
+            let running = self.backend.start_provisioning(&plan).await?;
+            (plan, running, true, Some(reason))
+        } else {
+            match self.backend.start_provisioning(&preferred).await {
+                Ok(running) => (preferred, running, false, None),
+                Err(err)
+                    if matches!(
+                        preferred,
+                        ProvisioningPlan::ConcurrentVirtualInterface { .. }
+                    ) =>
+                {
+                    let reason = format!("concurrent provisioning failed: {err}");
+                    tracing::warn!("{reason}; falling back to TDM for this session");
+                    let plan = ProvisioningPlan::TdmPrimaryInterface;
+                    let running = self.backend.start_provisioning(&plan).await?;
+                    (plan, running, true, Some(reason))
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        let scan_allowed = running.concurrent && self.adapter.capabilities().scan_during_ap;
         self.status
-            .set_error(
-                ErrorReason::NoKnownNetwork,
-                "no known Wi-Fi network is currently reachable",
-                None,
-            )
-            .await?;
-        Err(anyhow!("no known Wi-Fi network is currently reachable"))
+            .start_provisioning(plan, running.interface, scan_allowed, degraded, reason)
+            .await
+            .map_err(|err| Error::Storage(err.to_string()))?;
+        let sender = self.tx.clone();
+        let idle = Duration::from_secs(self.config.timeouts.provisioning_idle_seconds);
+        tokio::spawn(async move {
+            tokio::time::sleep(idle).await;
+            let _ = sender.send(Command::ProvisioningExpired(generation)).await;
+        });
+        Ok(())
+    }
+
+    async fn refresh_scan(&mut self) -> Result<Vec<Network>> {
+        let snapshot = self.status.snapshot().await;
+        if !snapshot.provisioning.active {
+            return Err(Error::Network("provisioning_inactive".to_string()));
+        }
+        if !snapshot.provisioning.scan_allowed {
+            return Err(Error::Network("scan_unavailable_in_tdm".to_string()));
+        }
+        let networks = self.backend.scan().await?;
+        self.status
+            .set_networks(networks.clone())
+            .await
+            .map_err(|err| Error::Storage(err.to_string()))?;
+        Ok(networks)
     }
 
     async fn connect(&mut self, request: ConnectionRequest) -> Result<()> {
-        let provisioning_active = self.status.snapshot().await.provisioning.active;
-        self.set_provisioning_operation(provisioning_active).await?;
-        let result = if provisioning_active {
-            self.backend.connect_from_provisioning(&request).await
-        } else {
-            self.backend.connect_request(&request).await
+        let snapshot = self.status.snapshot().await;
+        if !snapshot.provisioning.active {
+            return Err(Error::Network("provisioning_inactive".to_string()));
+        }
+        self.status
+            .set_provisioning_operation(true)
+            .await
+            .map_err(|err| Error::Storage(err.to_string()))?;
+        let initial_mode = snapshot.adapter.effective_mode;
+        let result = self.backend.connect(&request, initial_mode).await;
+        let (connection, degraded_reason) = match result {
+            Ok(info) => (Ok(info), None),
+            Err(err) if initial_mode == WifiMode::ConcurrentApSta => {
+                let reason = format!("concurrent STA connection failed: {err}");
+                tracing::warn!("{reason}; retrying with TDM for this session");
+                let _ = self.backend.stop_provisioning().await;
+                let _ = self.status.set_session_degradation(reason.clone()).await;
+                (
+                    self.backend
+                        .connect(&request, WifiMode::ProvisioningAp)
+                        .await,
+                    Some(reason),
+                )
+            }
+            Err(err) => (Err(err), None),
         };
 
-        match result {
-            Ok(_) => {
+        match connection {
+            Ok(info) => {
                 self.known_networks.upsert_success(&request);
-                self.network_store.save(&self.known_networks).await?;
-                self.desired.sta_enabled = true;
-                self.runtime_sta_override = None;
-                self.desired_store.save(&self.desired).await?;
+                self.store
+                    .save(&self.known_networks)
+                    .await
+                    .map_err(|err| Error::Storage(err.to_string()))?;
+                let retain = initial_mode == WifiMode::ConcurrentApSta
+                    && degraded_reason.is_none()
+                    && self.adapter.capabilities().retain_ap_after_connected
+                    && self.config.timeouts.retain_ap_after_connected_seconds > 0;
+                if !retain {
+                    let _ = self.backend.stop_provisioning().await;
+                }
                 self.status
-                    .set_network_desired(self.desired.clone())
-                    .await?;
-                if provisioning_active {
-                    self.stop_provisioning().await?;
-                } else {
-                    self.set_provisioning_operation(false).await?;
+                    .finish_provisioning(retain)
+                    .await
+                    .map_err(|err| Error::Storage(err.to_string()))?;
+                self.status
+                    .set_state(
+                        WifiState::Connected,
+                        if retain {
+                            WifiMode::ConcurrentApSta
+                        } else {
+                            WifiMode::Station
+                        },
+                        Some(info.ssid),
+                        Some(info.address),
+                    )
+                    .await
+                    .map_err(|err| Error::Storage(err.to_string()))?;
+                if retain {
+                    let generation = self.provisioning_generation;
+                    let sender = self.tx.clone();
+                    let delay =
+                        Duration::from_secs(self.config.timeouts.retain_ap_after_connected_seconds);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let _ = sender.send(Command::StopRetainedAp(generation)).await;
+                    });
                 }
                 Ok(())
             }
             Err(err) => {
-                self.set_provisioning_operation(false).await?;
+                let message = err.to_string();
+                let degradation =
+                    degraded_reason.or_else(|| snapshot.adapter.degradation_reason.clone());
+                if let Err(restore_err) = self.start_provisioning(degradation).await {
+                    let _ = self.status.set_error("connect_failed", &message).await;
+                    return Err(Error::Network(format!(
+                        "{message}; failed to restore provisioning AP: {restore_err}"
+                    )));
+                }
+                // AP 恢复成功后仍保留错误，避免 Web 只看到“返回配网”却丢失失败原因。
+                let _ = self.status.set_error("connect_failed", &message).await;
                 Err(err)
             }
         }
     }
 
-    async fn start_provisioning(&mut self) -> Result<()> {
-        if self.status.snapshot().await.provisioning.active {
-            return Ok(());
-        }
-        self.stop_ap_if_role(ApRole::Business).await?;
-        self.provisioning_generation = self.provisioning_generation.wrapping_add(1);
-        self.status
-            .set_provisioning(ProvisioningState {
-                active: true,
-                generation: self.provisioning_generation,
-                operation_in_progress: false,
-                mode: None,
-                last_error: None,
-            })
-            .await?;
-        if let Err(err) = self.backend.start_provisioning_ap().await {
-            self.status
-                .set_provisioning(ProvisioningState {
-                    active: false,
-                    generation: self.provisioning_generation,
-                    operation_in_progress: false,
-                    mode: None,
-                    last_error: Some(StatusError {
-                        reason: ErrorReason::ApStartFailed,
-                        message: err.to_string(),
-                    }),
-                })
-                .await?;
-            if self.effective_business_ap() {
-                let _ = self.start_business_ap_observed().await;
-            }
-            return Err(err);
-        }
-        let concurrent = self.backend.provisioning_ap_retained().await;
-        let interface = self.backend.current_ap_interface().await;
-        self.status
-            .set_ap_observed(ApObservedState {
-                running: true,
-                role: Some(ApRole::Provisioning),
-                interface,
-                ssid: Some(self.backend.provisioning_ap_ssid().await?),
-                address: Some(cidr_address(&self.config.ap.gateway_cidr).to_string()),
-                concurrent,
-            })
-            .await?;
-        self.status
-            .set_provisioning(ProvisioningState {
-                active: true,
-                generation: self.provisioning_generation,
-                operation_in_progress: false,
-                mode: Some(if concurrent {
-                    ProvisioningMode::Concurrent
-                } else {
-                    ProvisioningMode::TimeDivision
-                }),
-                last_error: None,
-            })
-            .await?;
-        if !concurrent {
-            self.status.clear_station(false).await?;
-        }
-        Ok(())
-    }
-
-    async fn stop_provisioning(&mut self) -> Result<()> {
-        self.stop_ap_if_role(ApRole::Provisioning).await?;
-        self.status
-            .set_provisioning(ProvisioningState {
-                active: false,
-                generation: self.provisioning_generation,
-                operation_in_progress: false,
-                mode: None,
-                last_error: None,
-            })
-            .await?;
-        if self.effective_business_ap() {
-            self.start_business_ap_observed().await?;
-        }
-        if self.effective_sta() {
-            let station = self.status.snapshot().await.network.observed.station;
-            if station.state == StationState::Connected {
-                self.status
-                    .set_state(WifiState::Connected, station.ssid, station.address)
-                    .await?;
-            } else {
-                self.connect_known_networks().await?;
-            }
-        } else {
-            self.status.clear_station(true).await?;
-        }
-        Ok(())
-    }
-
-    async fn set_provisioning_operation(&self, in_progress: bool) -> Result<()> {
-        let mut provisioning = self.status.snapshot().await.provisioning;
-        provisioning.operation_in_progress = in_progress;
-        self.status.set_provisioning(provisioning).await
-    }
-
-    async fn start_business_ap_observed(&self) -> Result<()> {
-        if self.status.snapshot().await.provisioning.active {
-            return Ok(());
-        }
-        self.backend.start_business_ap().await?;
-        let interface = self.backend.current_ap_interface().await;
-        let concurrent = interface.as_deref() == Some(self.config.interface.ap_name.as_str());
-        self.status
-            .set_ap_observed(ApObservedState {
-                running: true,
-                role: Some(ApRole::Business),
-                interface,
-                ssid: Some(self.config.business_ap.ssid.clone()),
-                address: Some(cidr_address(&self.config.business_ap.gateway_cidr).to_string()),
-                concurrent,
-            })
-            .await
-    }
-
-    async fn stop_ap_if_role(&self, role: ApRole) -> Result<()> {
-        let ap = self.status.snapshot().await.network.observed.ap;
-        if ap.running && ap.role == Some(role) {
-            self.backend.stop_active_ap().await?;
-            self.status
-                .set_ap_observed(ApObservedState::default())
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn acquire_lease(&mut self, purpose: String, ttl_seconds: u64) -> Result<StaLeaseStatus> {
-        if purpose.trim().is_empty() {
-            return Err(anyhow!("lease purpose must not be empty"));
-        }
-        let was_effective = self.effective_sta();
-        let ttl = self.cap_ttl(ttl_seconds);
-        let lease_id = format!(
-            "{}-{}-{}",
-            std::process::id(),
-            unix_timestamp(),
-            self.next_lease
-        );
-        self.next_lease = self.next_lease.wrapping_add(1);
-        let status = StaLeaseStatus {
-            lease_id: lease_id.clone(),
-            purpose,
-            expires_at: unix_timestamp().saturating_add(ttl),
-        };
-        self.leases.insert(
-            lease_id,
-            StaLease {
-                status: status.clone(),
-            },
-        );
-        self.publish_leases().await?;
-        if !was_effective && self.backend_ready {
-            self.connect_known_networks().await?;
-        }
-        Ok(status)
-    }
-
-    async fn renew_lease(&mut self, lease_id: &str, ttl_seconds: u64) -> Result<StaLeaseStatus> {
-        let ttl = self.cap_ttl(ttl_seconds);
-        let lease = self
-            .leases
-            .get_mut(lease_id)
-            .ok_or_else(|| anyhow!("lease not found: {lease_id}"))?;
-        lease.status.expires_at = unix_timestamp().saturating_add(ttl);
-        let status = lease.status.clone();
-        self.publish_leases().await?;
-        Ok(status)
-    }
-
-    async fn release_lease(&mut self, lease_id: &str) -> Result<()> {
-        let was_effective = self.effective_sta();
-        if self.leases.remove(lease_id).is_none() {
-            return Err(anyhow!("lease not found: {lease_id}"));
-        }
-        self.publish_leases().await?;
-        if was_effective && !self.effective_sta() && self.backend_ready {
-            self.backend.stop_station().await?;
-        }
-        Ok(())
-    }
-
-    async fn expire_leases(&mut self) {
-        let now = unix_timestamp();
-        let was_effective = self.effective_sta();
-        if !remove_expired_leases(&mut self.leases, now) {
-            return;
-        }
-        let _ = self.publish_leases().await;
-        if was_effective && !self.effective_sta() && self.backend_ready {
-            if let Err(err) = self.backend.stop_station().await {
-                tracing::warn!("failed to restore persistent STA state after lease expiry: {err}");
-            }
-        }
-    }
-
     async fn observe_station(&mut self) {
-        if !self.backend_ready || !self.effective_sta() {
-            return;
-        }
         let snapshot = self.status.snapshot().await;
-        if snapshot.network.observed.station.state != crate::status::StationState::Connected {
+        if !self.ready || snapshot.state != WifiState::Connected {
             return;
         }
-        match self.backend.station_is_connected().await {
+        match self.backend.station_connected().await {
             Ok(true) => {}
             Ok(false) | Err(_) => {
-                let ssid = snapshot.network.observed.station.ssid;
                 let _ = self
                     .status
-                    .set_state(crate::status::WifiState::Reconnecting, ssid, None)
+                    .set_state(
+                        WifiState::Disconnected,
+                        WifiMode::Station,
+                        snapshot.ssid,
+                        None,
+                    )
                     .await;
-                if let Err(err) = self.connect_known_networks().await {
-                    tracing::warn!("STA reconnect failed: {err}");
-                    if self.config.network_policy.provision_on_sta_failure
-                        && !snapshot.provisioning.active
-                    {
-                        let _ = self.start_provisioning().await;
-                    }
-                }
+                self.bootstrap().await;
             }
         }
-    }
-
-    async fn publish_leases(&self) -> Result<()> {
-        self.status
-            .set_sta_leases(
-                self.leases
-                    .values()
-                    .map(|lease| lease.status.clone())
-                    .collect(),
-            )
-            .await
-    }
-
-    fn cap_ttl(&self, ttl_seconds: u64) -> u64 {
-        ttl_seconds.min(self.config.network_policy.lease_max_ttl_seconds)
-    }
-
-    fn effective_sta(&self) -> bool {
-        effective_sta_state(
-            self.desired.sta_enabled,
-            self.runtime_sta_override,
-            self.leases.len(),
-        )
-    }
-
-    fn effective_business_ap(&self) -> bool {
-        self.runtime_business_ap_override
-            .unwrap_or(self.desired.business_ap_enabled)
-    }
-
-    fn require_backend(&self) -> Result<()> {
-        if self.backend_ready {
-            Ok(())
-        } else {
-            Err(anyhow!("Wi-Fi backend is unavailable"))
-        }
-    }
-}
-
-fn effective_sta_state(desired: bool, runtime_override: Option<bool>, lease_count: usize) -> bool {
-    runtime_override.unwrap_or(desired) || lease_count > 0
-}
-
-fn should_initialize_backend(requested: bool, ready: bool, initializing: bool) -> bool {
-    requested && !ready && !initializing
-}
-
-fn remove_expired_leases(leases: &mut BTreeMap<String, StaLease>, now: u64) -> bool {
-    let before = leases.len();
-    leases.retain(|_, lease| lease.status.expires_at > now);
-    before != leases.len()
-}
-
-fn cidr_address(cidr: &str) -> &str {
-    cidr.split_once('/').map_or(cidr, |(address, _)| address)
-}
-
-fn classify_backend_error(message: &str) -> ErrorReason {
-    if message.contains("required command not found") {
-        ErrorReason::CommandMissing
-    } else if message.contains("not found") && message.contains("interface") {
-        ErrorReason::InterfaceMissing
-    } else if message.contains("owner") || message.contains("busy") {
-        ErrorReason::InterfaceBusy
-    } else {
-        ErrorReason::BackendUnavailable
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{BackendPreparation, ConnectedInfo, RunningAp};
+    use crate::status::AdapterStatus;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
-    #[test]
-    fn lease_ttl_is_bounded_by_policy() {
-        assert_eq!(10_u64.min(60), 10);
-        assert_eq!(120_u64.min(60), 60);
+    struct FakeBackend {
+        plans: Mutex<Vec<ProvisioningPlan>>,
+        starts: AtomicUsize,
+        connects: AtomicUsize,
+        fail_first_concurrent: bool,
+        fail_first_concurrent_connect: bool,
     }
 
-    #[test]
-    fn cidr_address_removes_prefix() {
-        assert_eq!(cidr_address("192.168.5.1/24"), "192.168.5.1");
+    impl FakeBackend {
+        fn new(fail_first_concurrent: bool, fail_first_concurrent_connect: bool) -> Self {
+            Self {
+                plans: Mutex::new(Vec::new()),
+                starts: AtomicUsize::new(0),
+                connects: AtomicUsize::new(0),
+                fail_first_concurrent,
+                fail_first_concurrent_connect,
+            }
+        }
     }
 
-    #[test]
-    fn backend_retry_waits_for_request_and_avoids_overlap() {
-        assert!(!should_initialize_backend(false, false, false));
-        assert!(should_initialize_backend(true, false, false));
-        assert!(!should_initialize_backend(true, true, false));
-        assert!(!should_initialize_backend(true, false, true));
+    #[async_trait]
+    impl WifiBackend for FakeBackend {
+        async fn prepare(&self) -> Result<BackendPreparation> {
+            Ok(BackendPreparation {
+                profile: Default::default(),
+                adapter_match: crate::adapter::AdapterMatch::Unknown,
+            })
+        }
+
+        async fn scan(&self) -> Result<Vec<Network>> {
+            Ok(vec![Network {
+                ssid: "test".to_string(),
+                signal: 80,
+                security: "WPA".to_string(),
+            }])
+        }
+
+        async fn start_provisioning(&self, plan: &ProvisioningPlan) -> Result<RunningAp> {
+            self.plans.lock().expect("plans").push(plan.clone());
+            let start = self.starts.fetch_add(1, Ordering::Relaxed);
+            if self.fail_first_concurrent
+                && start == 0
+                && matches!(plan, ProvisioningPlan::ConcurrentVirtualInterface { .. })
+            {
+                return Err(Error::Network("virtual interface failed".to_string()));
+            }
+            Ok(RunningAp {
+                interface: match plan {
+                    ProvisioningPlan::TdmPrimaryInterface => "wlan0",
+                    ProvisioningPlan::ConcurrentVirtualInterface { .. } => "wlan0_ap",
+                }
+                .to_string(),
+                concurrent: matches!(plan, ProvisioningPlan::ConcurrentVirtualInterface { .. }),
+            })
+        }
+
+        async fn stop_provisioning(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn connect(
+            &self,
+            request: &ConnectionRequest,
+            from: WifiMode,
+        ) -> Result<ConnectedInfo> {
+            let attempt = self.connects.fetch_add(1, Ordering::Relaxed);
+            if self.fail_first_concurrent_connect
+                && attempt == 0
+                && from == WifiMode::ConcurrentApSta
+            {
+                return Err(Error::Network("concurrent association failed".to_string()));
+            }
+            Ok(ConnectedInfo {
+                ssid: request.ssid.clone(),
+                address: "192.0.2.10".to_string(),
+            })
+        }
+
+        async fn station_connected(&self) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn interface_addresses(
+            &self,
+            _interfaces: &[String],
+        ) -> Result<Vec<(String, String)>> {
+            Ok(Vec::new())
+        }
+
+        async fn shutdown(&self) {}
     }
 
-    #[test]
-    fn multiple_leases_keep_sta_enabled_until_last_one_expires() {
-        assert!(effective_sta_state(false, None, 2));
-        assert!(effective_sta_state(false, None, 1));
-        assert!(!effective_sta_state(false, None, 0));
-        assert!(effective_sta_state(true, None, 0));
+    async fn actor(
+        backend: Arc<FakeBackend>,
+    ) -> (NetworkActor, Arc<StatusPublisher>, Arc<dyn WifiAdapter>) {
+        let config = Arc::new(
+            AppConfig::load_from_str(include_str!("../configs.toml"))
+                .expect("test config should parse"),
+        );
+        let adapter = crate::selected_adapter();
+        let path = std::env::temp_dir().join(format!(
+            "wlan0-bootstrap-network-status-{}-{}.json",
+            std::process::id(),
+            backend.starts.load(Ordering::Relaxed)
+        ));
+        let status = StatusPublisher::new(
+            path,
+            AdapterStatus::new(adapter.metadata(), adapter.capabilities()),
+        )
+        .await
+        .expect("status");
+        let (tx, rx) = mpsc::channel(8);
+        (
+            NetworkActor {
+                config,
+                adapter: adapter.clone(),
+                backend,
+                status: status.clone(),
+                known_networks: KnownNetworks::default(),
+                store: NetworkStore::new(std::env::temp_dir().join(format!(
+                    "wlan0-bootstrap-networks-{}.toml",
+                    std::process::id()
+                ))),
+                tx,
+                rx,
+                connect_busy: Arc::new(AtomicBool::new(false)),
+                initialization_requested: true,
+                initializing: false,
+                ready: true,
+                provisioning_generation: 0,
+            },
+            status,
+            adapter,
+        )
     }
 
-    #[test]
-    fn expiry_removes_only_elapsed_leases() {
-        let mut leases = BTreeMap::from([
-            (
-                "expired".to_string(),
-                StaLease {
-                    status: StaLeaseStatus {
-                        lease_id: "expired".to_string(),
-                        purpose: "test".to_string(),
-                        expires_at: 10,
-                    },
-                },
-            ),
-            (
-                "active".to_string(),
-                StaLease {
-                    status: StaLeaseStatus {
-                        lease_id: "active".to_string(),
-                        purpose: "test".to_string(),
-                        expires_at: 30,
-                    },
-                },
-            ),
-        ]);
-        assert!(remove_expired_leases(&mut leases, 20));
-        assert_eq!(leases.keys().next().map(String::as_str), Some("active"));
+    #[cfg(feature = "wifi-rtl8723bs")]
+    #[tokio::test]
+    async fn rtl_provisioning_is_tdm_and_rejects_live_scan() {
+        let backend = Arc::new(FakeBackend::new(false, false));
+        let (mut actor, status, _) = actor(backend.clone()).await;
+        actor.start_provisioning(None).await.expect("provisioning");
+        assert_eq!(
+            backend.plans.lock().expect("plans").as_slice(),
+            &[ProvisioningPlan::TdmPrimaryInterface]
+        );
+        assert_eq!(
+            actor
+                .refresh_scan()
+                .await
+                .expect_err("scan must fail")
+                .to_string(),
+            "network operation failed: scan_unavailable_in_tdm"
+        );
+        assert!(!status.snapshot().await.provisioning.scan_allowed);
+    }
+
+    #[cfg(feature = "wifi-ap6256")]
+    #[tokio::test]
+    async fn ap6256_degradation_is_session_local() {
+        let backend = Arc::new(FakeBackend::new(true, false));
+        let (mut actor, status, _) = actor(backend.clone()).await;
+        actor
+            .start_provisioning(None)
+            .await
+            .expect("fallback session");
+        let first = status.snapshot().await;
+        assert!(first.adapter.session_degraded);
+        assert!(matches!(
+            first.adapter.session_plan,
+            Some(ProvisioningPlan::TdmPrimaryInterface)
+        ));
+
+        actor.backend.stop_provisioning().await.expect("stop");
+        actor
+            .status
+            .finish_provisioning(false)
+            .await
+            .expect("finish");
+        actor.start_provisioning(None).await.expect("next session");
+        {
+            let plans = backend.plans.lock().expect("plans");
+            assert!(matches!(
+                plans.as_slice(),
+                [
+                    ProvisioningPlan::ConcurrentVirtualInterface { .. },
+                    ProvisioningPlan::TdmPrimaryInterface,
+                    ProvisioningPlan::ConcurrentVirtualInterface { .. }
+                ]
+            ));
+        }
+        assert!(!status.snapshot().await.adapter.session_degraded);
+    }
+
+    #[cfg(feature = "wifi-ap6256")]
+    #[tokio::test]
+    async fn ap6256_concurrent_session_allows_live_scan() {
+        let backend = Arc::new(FakeBackend::new(false, false));
+        let (mut actor, status, _) = actor(backend).await;
+        actor
+            .start_provisioning(None)
+            .await
+            .expect("concurrent session");
+        assert!(status.snapshot().await.provisioning.scan_allowed);
+        assert_eq!(
+            actor.refresh_scan().await.expect("live scan")[0].ssid,
+            "test"
+        );
+    }
+
+    #[cfg(feature = "wifi-ap6256")]
+    #[tokio::test]
+    async fn ap6256_connection_fallback_is_visible_in_status() {
+        let backend = Arc::new(FakeBackend::new(false, true));
+        let (mut actor, status, _) = actor(backend).await;
+        actor
+            .start_provisioning(None)
+            .await
+            .expect("concurrent session");
+        actor
+            .connect(ConnectionRequest {
+                ssid: "test".to_string(),
+                password: "password".to_string(),
+            })
+            .await
+            .expect("TDM retry should connect");
+        let snapshot = status.snapshot().await;
+        assert_eq!(snapshot.state, WifiState::Connected);
+        assert!(snapshot.adapter.session_degraded);
+        assert!(snapshot
+            .adapter
+            .degradation_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("concurrent STA connection failed")));
     }
 }

@@ -12,6 +12,13 @@ WLAN0_BOOTSTRAP_LICENSE = MIT
 WLAN0_BOOTSTRAP_LICENSE_FILES = LICENSE
 WLAN0_BOOTSTRAP_VENDOR_DIR = $(DL_DIR)/wlan0-bootstrap-vendor
 
+ifeq ($(BR2_PACKAGE_WLAN0_BOOTSTRAP_WIFI_RTL8723BS),y)
+WLAN0_BOOTSTRAP_CARGO_FEATURE = wifi-rtl8723bs
+endif
+ifeq ($(BR2_PACKAGE_WLAN0_BOOTSTRAP_WIFI_AP6256),y)
+WLAN0_BOOTSTRAP_CARGO_FEATURE = wifi-ap6256
+endif
+
 define WLAN0_BOOTSTRAP_PREPARE_VENDOR
 	mkdir -p $(@D)/.cargo $(WLAN0_BOOTSTRAP_VENDOR_DIR)
 	lock_hash=$$(sha256sum $(@D)/Cargo.lock | cut -d ' ' -f 1); \
@@ -38,6 +45,7 @@ define WLAN0_BOOTSTRAP_BUILD_CMDS
 		$(PKG_CARGO_ENV) \
 		cargo build \
 			--offline \
+			--features $(WLAN0_BOOTSTRAP_CARGO_FEATURE) \
 			$(if $(BR2_ENABLE_DEBUG),,--release) \
 			--manifest-path Cargo.toml \
 			--locked
@@ -50,6 +58,7 @@ define WLAN0_BOOTSTRAP_INSTALL_TARGET_CMDS
 		$(PKG_CARGO_ENV) \
 		cargo install \
 			--offline \
+			--features $(WLAN0_BOOTSTRAP_CARGO_FEATURE) \
 			--root $(TARGET_DIR)/usr/ \
 			--bins \
 			--path ./ \
@@ -66,9 +75,7 @@ endef
 
 define WLAN0_BOOTSTRAP_INSTALL_CONFIG
 	$(INSTALL) -D -m 0600 $(@D)/configs.toml \
-		$(TARGET_DIR)/usr/share/wlan0-bootstrap/defaults/config.toml
-	$(INSTALL) -D -m 0755 $(WLAN0_BOOTSTRAP_BUILDROOT_DIR)/wlan0-bootstrap-userdata-prepare \
-		$(TARGET_DIR)/usr/libexec/wlan0-bootstrap-userdata-prepare
+		$(TARGET_DIR)/etc/wlan0-bootstrap/config.toml
 endef
 
 define WLAN0_BOOTSTRAP_EXCLUDE_DHCPCD_WLAN0

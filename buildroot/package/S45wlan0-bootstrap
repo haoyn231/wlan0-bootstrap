@@ -1,8 +1,7 @@
 #!/bin/sh
 
 DAEMON="/usr/bin/wlan0-bootstrap"
-CONFIG="/userdata/wlan0-bootstrap/config.toml"
-USERDATA_PREPARE="/usr/libexec/wlan0-bootstrap-userdata-prepare"
+CONFIG="/etc/wlan0-bootstrap/config.toml"
 PIDFILE="/var/run/wlan0-bootstrap.pid"
 LOGFILE="/var/log/wlan0-bootstrap.log"
 
@@ -14,7 +13,7 @@ start() {
 	printf "Starting wlan0-bootstrap (background): "
 	mkdir -p /run/wlan0-bootstrap /var/log
 
-	if ! "$USERDATA_PREPARE" >>"$LOGFILE" 2>&1 || [ ! -s "$CONFIG" ]; then
+	if [ ! -s "$CONFIG" ]; then
 		echo "FAIL"
 		return 1
 	fi

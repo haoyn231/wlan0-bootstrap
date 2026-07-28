@@ -7,6 +7,10 @@ edition = "2021"
 rust-version = "1.74.1"
 license = "MIT"
 
+[features]
+wifi-rtl8723bs = []
+wifi-ap6256 = []
+
 [dependencies]
 # 异步运行时
 tokio = { version = "1", default-features = false, features = [
@@ -36,9 +40,8 @@ serde_json = "1.0"
 
 # 配置与错误处理
 toml = "=0.5.11"
-once_cell = "1.19"
 anyhow = "1.0"
-libc = "0.2"
+thiserror = "1.0"
 
 # 日志
 tracing = "0.1"
@@ -52,12 +55,6 @@ async-trait = "0.1.79"
 
 # MIME 类型推断
 mime_guess = "2.0.5"
-
-# mDNS / DNS-SD 设备发现
-mdns-sd = "0.19.2"
-
-# 本地生成业务入口二维码
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 # release 配置
 [profile.release]
