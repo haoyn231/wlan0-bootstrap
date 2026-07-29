@@ -116,7 +116,7 @@ REMOTE_BIN=/usr/bin/wlan0-bootstrap INSTALL_INIT=1 buildroot/deploy-adb.sh
 START_AFTER=1 buildroot/deploy-adb.sh
 ```
 
-注意：`config.toml` 是产品运行时配置。热点名称、热点密码、AP 保留时间、mDNS 前缀、业务服务名称和访问链接都应该通过它修改，不需要重新编译二进制。
+注意：`config.toml` 是产品运行时配置。设备 AP 名称、密码、mDNS 前缀、业务服务名称和访问链接都应该通过它修改，不需要重新编译二进制。旧 AP 保留时间字段仅兼容解析，不再影响运行。
 
 ## 6. 手动验证
 
@@ -126,22 +126,21 @@ START_AFTER=1 buildroot/deploy-adb.sh
 RUST_LOG=debug /root/wlan0-bootstrap --config /userdata/wlan0-bootstrap/config.toml
 ```
 
-如果要强制进入配网 AP 流程：
+设备 AP 现在常驻，不需要删除已知网络来强制进入 AP。调试前先通过 init 正常停止旧进程，再以前台模式启动：
 
 ```sh
-killall wlan0-bootstrap hostapd dnsmasq wpa_supplicant 2>/dev/null
-iw dev wlan0_ap del 2>/dev/null
-mv /userdata/wlan0-bootstrap/networks.toml \
-  /userdata/wlan0-bootstrap/networks.toml.test-backup
+/etc/init.d/S45wlan0-bootstrap stop
 RUST_LOG=debug /root/wlan0-bootstrap --config /userdata/wlan0-bootstrap/config.toml
 ```
 
-正确的 AP+STA 保留路径日志应包含：
+正确的常驻 AP+STA 路径日志应包含：
 
 ```text
-creating provisioning AP interface: phy_interface=wlan0 ap_interface=wlan0_ap
+creating permanent device AP interface: phy_interface=wlan0 ap_interface=wlan0_ap
 hostapd started: interface=wlan0_ap
 dnsmasq started: interface=wlan0_ap
-connecting STA while retaining provisioning AP
-STA connection succeeded with provisioning AP retained
+connecting STA while retaining permanent device AP
+STA connection succeeded
 ```
+
+需要测试空已知网络时，应通过 Web 管理页或 `/api/v2/network/known/forget` 逐个忘记网络，不要移动或删除整个 `networks.toml`。

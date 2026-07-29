@@ -23,6 +23,7 @@ tokio = { version = "1", default-features = false, features = [
 
 # Web 框架
 axum = "=0.6.20"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 # wpa_supplicant 控制接口
 wpa-ctrl = "0.3.0"

@@ -1,5 +1,4 @@
 use super::WpaCtrlBackend;
-use crate::status::{ErrorReason, WifiState};
 use crate::structs::Network;
 use anyhow::{anyhow, Result};
 use std::time::Duration;
@@ -7,10 +6,7 @@ use std::time::Duration;
 impl WpaCtrlBackend {
     pub async fn scan(&self) -> Result<Vec<Network>> {
         // 扫描仍通过 wpa_supplicant 控制接口完成。
-        // 这里缓存的是进入 Soft AP 前的 STA 扫描结果，供配网页展示。
-        self.status
-            .set_state(WifiState::Scanning, None, None)
-            .await?;
+        // 扫描结果缓存供常驻网络管理页读取；扫描不得改变设备 AP 生命周期。
         let mut networks = Vec::new();
         let mut last_error = None;
         for attempt in 1..=3 {
@@ -34,13 +30,9 @@ impl WpaCtrlBackend {
         }
 
         if networks.is_empty() {
-            let message = last_error.map_or_else(
-                || "scan returned no networks".to_string(),
-                |err| format!("scan failed after retries: {}", err),
-            );
-            self.status
-                .set_error(ErrorReason::ScanFailed, message, None)
-                .await?;
+            if let Some(error) = last_error {
+                return Err(anyhow!("scan failed after retries: {}", error));
+            }
         }
 
         self.replace_scan_cache(networks.clone()).await;
@@ -51,54 +43,9 @@ impl WpaCtrlBackend {
         self.scan_cache.read().await.clone()
     }
 
-    pub async fn refresh_scan_cache_from_provisioning(&self) -> Result<Vec<Network>> {
-        // 配网 Web 界面的手动刷新只在 AP+STA 并发路径中执行。
-        // 如果当前回退到 wlan0 单接口 AP，扫描会和 hostapd 抢同一个接口，应让用户看到明确失败。
-        if !self.provisioning_ap_retained().await {
-            return Err(anyhow!(
-                "scan_refresh_unavailable_without_ap_sta_concurrency"
-            ));
-        }
-
-        tracing::info!(
-            "refreshing Wi-Fi scan cache from provisioning UI: ap_interface={:?}",
-            self.current_ap_interface().await
-        );
-        let networks = self.scan_once().await?;
-        self.replace_scan_cache(networks.clone()).await;
-        Ok(networks)
-    }
-
     async fn replace_scan_cache(&self, networks: Vec<Network>) {
         tracing::info!("updated Wi-Fi scan cache: networks={}", networks.len());
         *self.scan_cache.write().await = networks;
-    }
-
-    pub(super) async fn refresh_scan_cache_before_ap_restore(&self, ssid: &str) {
-        // 连接失败后仍处在 STA/wpa_supplicant 控制路径上，此时还没有重新启动 hostapd。
-        // 在这里额外扫描一次，可以让恢复 AP 后的 /api/scan 返回更新过的 Wi-Fi 列表。
-        tracing::info!(
-            "refreshing Wi-Fi scan cache before provisioning AP restore: failed_ssid={}",
-            ssid
-        );
-        match self.scan_once().await {
-            Ok(networks) => {
-                let count = networks.len();
-                self.replace_scan_cache(networks).await;
-                tracing::info!(
-                    "refreshed Wi-Fi scan cache before provisioning AP restore: networks={}",
-                    count
-                );
-            }
-            Err(err) => {
-                // 扫描失败不能阻断 AP 回退，否则用户会失去继续配网的入口。
-                tracing::warn!(
-                    "failed to refresh Wi-Fi scan cache before provisioning AP restore: ssid={} error={}",
-                    ssid,
-                    err
-                );
-            }
-        }
     }
 
     async fn scan_once(&self) -> Result<Vec<Network>> {

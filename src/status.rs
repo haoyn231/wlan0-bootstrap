@@ -15,6 +15,7 @@ pub const SCHEMA_VERSION: u8 = 2;
 pub enum WifiState {
     Booting,
     Preflight,
+    Idle,
     Scanning,
     ConnectingKnown,
     Connected,
@@ -45,6 +46,37 @@ pub enum ErrorReason {
     Conflict,
     LeaseNotFound,
     InternalError,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionAttemptSource {
+    Startup,
+    Retry,
+    Reconnect,
+    Manual,
+    KnownNetwork,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionAttemptState {
+    Queued,
+    Connecting,
+    Connected,
+    Failed,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ConnectionAttempt {
+    pub attempt_id: String,
+    pub ssid: String,
+    pub source: ConnectionAttemptSource,
+    pub state: ConnectionAttemptState,
+    pub error: Option<StatusError>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub next_retry_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -115,6 +147,7 @@ pub struct NetworkObservedState {
     pub backend: BackendObservedState,
     pub station: StationObservedState,
     pub ap: ApObservedState,
+    pub connection_attempt: Option<ConnectionAttempt>,
     pub sta_leases: Vec<StaLeaseStatus>,
     pub last_error: Option<StatusError>,
     pub device: Option<DeviceProfile>,
@@ -275,6 +308,7 @@ impl StatusPublisher {
                             address: None,
                         },
                         ap: ApObservedState::default(),
+                        connection_attempt: None,
                         sta_leases: Vec::new(),
                         last_error: None,
                         device: None,
@@ -357,6 +391,24 @@ impl StatusPublisher {
                 initializing: false,
                 error: None,
             };
+            if snapshot
+                .network
+                .observed
+                .last_error
+                .as_ref()
+                .is_some_and(|error| {
+                    matches!(
+                        error.reason,
+                        ErrorReason::CommandMissing
+                            | ErrorReason::PermissionDenied
+                            | ErrorReason::InterfaceMissing
+                            | ErrorReason::InterfaceBusy
+                            | ErrorReason::BackendUnavailable
+                    )
+                })
+            {
+                snapshot.network.observed.last_error = None;
+            }
         }
         self.publish("network_backend_ready").await
     }
@@ -402,6 +454,32 @@ impl StatusPublisher {
         self.publish("ap_observed_changed").await
     }
 
+    pub async fn set_connection_attempt(&self, attempt: Option<ConnectionAttempt>) -> Result<()> {
+        {
+            let mut snapshot = self.snapshot.write().await;
+            if let Some(attempt) = &attempt {
+                snapshot.network.observed.phase = match attempt.state {
+                    ConnectionAttemptState::Queued => WifiState::Idle,
+                    ConnectionAttemptState::Connecting => WifiState::ConnectingKnown,
+                    ConnectionAttemptState::Connected => WifiState::Connected,
+                    ConnectionAttemptState::Failed => WifiState::Failed,
+                };
+                snapshot.network.observed.station.state = match attempt.state {
+                    ConnectionAttemptState::Queued => StationState::Disconnected,
+                    ConnectionAttemptState::Connecting => StationState::Connecting,
+                    ConnectionAttemptState::Connected => StationState::Connected,
+                    ConnectionAttemptState::Failed => StationState::Error,
+                };
+                snapshot.network.observed.station.ssid = Some(attempt.ssid.clone());
+                if attempt.state != ConnectionAttemptState::Connected {
+                    snapshot.network.observed.station.address = None;
+                }
+            }
+            snapshot.network.observed.connection_attempt = attempt;
+        }
+        self.publish("connection_attempt_changed").await
+    }
+
     pub async fn set_provisioning(&self, provisioning: ProvisioningState) -> Result<()> {
         self.snapshot.write().await.provisioning = provisioning;
         self.publish("provisioning_changed").await
@@ -419,16 +497,7 @@ impl StatusPublisher {
         ssid: Option<String>,
         address: Option<String>,
     ) -> Result<()> {
-        self.set_state_inner(state, ssid, address, true).await
-    }
-
-    pub async fn set_state_retaining_error(
-        &self,
-        state: WifiState,
-        ssid: Option<String>,
-        address: Option<String>,
-    ) -> Result<()> {
-        self.set_state_inner(state, ssid, address, false).await
+        self.set_state_inner(state, ssid, address).await
     }
 
     async fn set_state_inner(
@@ -436,7 +505,6 @@ impl StatusPublisher {
         state: WifiState,
         ssid: Option<String>,
         address: Option<String>,
-        clear_error: bool,
     ) -> Result<()> {
         {
             let mut snapshot = self.snapshot.write().await;
@@ -467,19 +535,18 @@ impl StatusPublisher {
                     snapshot.network.observed.station.ssid = ssid;
                     snapshot.network.observed.station.address = None;
                 }
-                WifiState::Booting | WifiState::Preflight | WifiState::ShuttingDown => {
+                WifiState::Booting
+                | WifiState::Preflight
+                | WifiState::Idle
+                | WifiState::ShuttingDown => {
                     snapshot.network.observed.station.state = StationState::Disconnected;
                     snapshot.network.observed.station.ssid = None;
                     snapshot.network.observed.station.address = None;
                 }
                 WifiState::ProvisioningApStarting | WifiState::ProvisioningApRunning => {
-                    // AP 与 STA 是独立观测维度。并发 AP 启停不能覆盖仍然有效的
-                    // station 关联；单接口时分模式由网络 actor 在确认 AP profile 后
-                    // 显式清理 station 状态。
+                    // AP 与 STA 是独立观测维度。兼容的 AP phase 不能覆盖仍然有效的
+                    // station 关联；当前运行时不再执行单接口时分切换。
                 }
-            }
-            if clear_error {
-                snapshot.network.observed.last_error = None;
             }
         }
         self.publish("network_observed_changed").await
@@ -489,7 +556,7 @@ impl StatusPublisher {
         &self,
         reason: ErrorReason,
         message: impl Into<String>,
-        ssid: Option<String>,
+        _ssid: Option<String>,
     ) -> Result<()> {
         let error = StatusError {
             reason,
@@ -498,12 +565,7 @@ impl StatusPublisher {
         {
             let mut snapshot = self.snapshot.write().await;
             snapshot.network.observed.phase = WifiState::Failed;
-            snapshot.network.observed.station.state = StationState::Error;
-            snapshot.network.observed.station.ssid = ssid;
-            snapshot.network.observed.last_error = Some(error.clone());
-            if snapshot.provisioning.active {
-                snapshot.provisioning.last_error = Some(error);
-            }
+            snapshot.network.observed.last_error = Some(error);
         }
         self.publish("network_error").await
     }
@@ -518,8 +580,44 @@ impl StatusPublisher {
             };
             snapshot.network.observed.station.ssid = None;
             snapshot.network.observed.station.address = None;
+            snapshot.network.observed.phase = WifiState::Idle;
         }
         self.publish("station_changed").await
+    }
+
+    pub async fn clear_connection_attempt(&self) -> Result<()> {
+        self.snapshot
+            .write()
+            .await
+            .network
+            .observed
+            .connection_attempt = None;
+        self.publish("connection_attempt_changed").await
+    }
+
+    pub async fn clear_global_error_if(&self, reason: ErrorReason) -> Result<()> {
+        let mut changed = false;
+        {
+            let mut snapshot = self.snapshot.write().await;
+            if snapshot
+                .network
+                .observed
+                .last_error
+                .as_ref()
+                .is_some_and(|error| error.reason == reason)
+            {
+                snapshot.network.observed.last_error = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish("network_error_cleared").await?;
+        }
+        Ok(())
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<StatusEvent> {
+        self.events.subscribe()
     }
 
     pub async fn set_discovery_hostname(&self, hostname: String) -> Result<()> {
@@ -614,6 +712,7 @@ mod tests {
                         address: None,
                     },
                     ap: ApObservedState::default(),
+                    connection_attempt: None,
                     sta_leases: Vec::new(),
                     last_error: None,
                     device: None,
@@ -716,6 +815,113 @@ mod tests {
         assert_eq!(station.state, StationState::Connected);
         assert_eq!(station.ssid.as_deref(), Some("home-wifi"));
         assert_eq!(station.address.as_deref(), Some("192.168.1.20"));
+        std::fs::remove_dir_all(base).ok();
+    }
+
+    #[tokio::test]
+    async fn newer_connection_attempt_replaces_historical_failure_without_stopping_ap() {
+        let base = std::env::temp_dir().join(format!(
+            "wlan0-bootstrap-status-attempt-{}",
+            std::process::id()
+        ));
+        let publisher = StatusPublisher::new(
+            base.join("status.json"),
+            base.join("events.sock"),
+            NetworkDesiredState {
+                business_ap_enabled: true,
+                sta_enabled: true,
+            },
+            "wlan0".to_string(),
+        )
+        .await
+        .expect("publisher should start");
+        publisher
+            .set_ap_observed(ApObservedState {
+                running: true,
+                role: Some(ApRole::Provisioning),
+                interface: Some("wlan0_ap".to_string()),
+                ssid: Some("wlan0-bootstrap".to_string()),
+                address: Some("192.168.4.1".to_string()),
+                concurrent: true,
+            })
+            .await
+            .expect("AP state should publish");
+        publisher
+            .set_connection_attempt(Some(ConnectionAttempt {
+                attempt_id: "old".to_string(),
+                ssid: "Old".to_string(),
+                source: ConnectionAttemptSource::Manual,
+                state: ConnectionAttemptState::Failed,
+                error: Some(StatusError {
+                    reason: ErrorReason::WrongPassword,
+                    message: "wrong password".to_string(),
+                }),
+                created_at: 1,
+                updated_at: 2,
+                next_retry_at: None,
+            }))
+            .await
+            .expect("old attempt should publish");
+        publisher
+            .set_connection_attempt(Some(ConnectionAttempt {
+                attempt_id: "new".to_string(),
+                ssid: "New".to_string(),
+                source: ConnectionAttemptSource::Manual,
+                state: ConnectionAttemptState::Queued,
+                error: None,
+                created_at: 3,
+                updated_at: 3,
+                next_retry_at: None,
+            }))
+            .await
+            .expect("new attempt should publish");
+
+        let snapshot = publisher.snapshot().await;
+        let attempt = snapshot
+            .network
+            .observed
+            .connection_attempt
+            .expect("attempt should exist");
+        assert_eq!(attempt.attempt_id, "new");
+        assert!(attempt.error.is_none());
+        assert!(snapshot.network.observed.ap.running);
+        std::fs::remove_dir_all(base).ok();
+    }
+
+    #[tokio::test]
+    async fn subscribers_receive_complete_status_events() {
+        let base = std::env::temp_dir().join(format!(
+            "wlan0-bootstrap-status-events-{}",
+            std::process::id()
+        ));
+        let publisher = StatusPublisher::new(
+            base.join("status.json"),
+            base.join("events.sock"),
+            NetworkDesiredState {
+                business_ap_enabled: true,
+                sta_enabled: true,
+            },
+            "wlan0".to_string(),
+        )
+        .await
+        .expect("publisher should start");
+        let mut receiver = publisher.subscribe();
+        publisher
+            .clear_station(false)
+            .await
+            .expect("station state should publish");
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("event receive should not time out")
+            .expect("event channel should remain open");
+
+        assert_eq!(event.schema_version, SCHEMA_VERSION);
+        assert_eq!(event.event, "station_changed");
+        assert_eq!(
+            event.snapshot.network.observed.station.state,
+            StationState::Disconnected
+        );
         std::fs::remove_dir_all(base).ok();
     }
 }

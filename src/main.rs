@@ -20,7 +20,7 @@ use backend::WpaCtrlBackend;
 use config::{AppConfig, CliCommand, CliOptions};
 use network::{start_network_actor, DesiredStateStore};
 use networks::{KnownNetworks, NetworkStore};
-use status::{NetworkDesiredState, StatusPublisher, WifiState};
+use status::{ErrorReason, NetworkDesiredState, StatusPublisher, WifiState};
 use std::sync::Arc;
 use web_server::WebServer;
 
@@ -54,14 +54,17 @@ async fn main() -> Result<()> {
     let config = Arc::new(AppConfig::load(&options)?);
 
     let desired_store = DesiredStateStore::new(config.desired_state_path());
-    let desired = match desired_store.load_or_default(&config).await {
-        Ok(desired) => desired,
+    let (desired, desired_error) = match desired_store.load_or_default(&config).await {
+        Ok(desired) => (desired, None),
         Err(err) => {
             tracing::warn!("failed to load desired network state, using config defaults: {err}");
-            NetworkDesiredState {
-                business_ap_enabled: config.network_policy.business_ap_enabled,
-                sta_enabled: config.network_policy.sta_enabled,
-            }
+            (
+                NetworkDesiredState {
+                    business_ap_enabled: true,
+                    sta_enabled: config.network_policy.sta_enabled,
+                },
+                Some(err.to_string()),
+            )
         }
     };
     let status = StatusPublisher::new(
@@ -71,6 +74,11 @@ async fn main() -> Result<()> {
         config.interface.name.clone(),
     )
     .await?;
+    if let Some(error) = desired_error {
+        let _ = status
+            .set_error(ErrorReason::StorageFailed, error, None)
+            .await;
+    }
     status.start_event_server().await?;
 
     if let Ok(hostname) = discovery::resolve_discovery_hostname(&config).await {
@@ -82,6 +90,9 @@ async fn main() -> Result<()> {
         Ok(networks) => networks,
         Err(err) => {
             tracing::warn!("failed to load known networks, starting with an empty list: {err}");
+            let _ = status
+                .set_error(ErrorReason::StorageFailed, err.to_string(), None)
+                .await;
             KnownNetworks::default()
         }
     };

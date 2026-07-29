@@ -13,7 +13,7 @@
           <img src="assets/current-robotics-icon-white.svg" alt="Current Robotics" class="brand-mark">
           <div>
             <h1>wlan0 bootstrap</h1>
-            <p>服务入口与网络管理</p>
+            <p>服务入口与常驻网络管理</p>
           </div>
         </div>
         <div id="backend-pill" class="pill neutral">正在初始化网络</div>
@@ -40,33 +40,49 @@
       <section id="network-view" class="view">
         <div class="state-grid">
           <article class="state-card">
-            <span>STA 目标 / 实况</span>
-            <strong id="sta-state">—</strong>
-            <small id="sta-detail"></small>
-          </article>
-          <article class="state-card">
-            <span>业务 AP 目标 / 实况</span>
+            <span>设备 AP</span>
             <strong id="ap-state">—</strong>
             <small id="ap-detail"></small>
           </article>
           <article class="state-card">
-            <span>配网会话</span>
-            <strong id="provisioning-state">—</strong>
-            <small id="provisioning-detail"></small>
+            <span>STA 连接</span>
+            <strong id="sta-state">—</strong>
+            <small id="sta-detail"></small>
+          </article>
+          <article class="state-card attempt-card">
+            <span>当前连接尝试</span>
+            <strong id="attempt-state">—</strong>
+            <small id="attempt-detail"></small>
+            <div id="attempt-error" class="inline-error hidden"></div>
           </article>
         </div>
 
         <div id="network-error" class="notice error hidden"></div>
-        <div class="section-heading network-heading">
-          <div>
-            <h2>Wi‑Fi 网络</h2>
-            <p>提交成功后会保存凭据并持久启用 STA。</p>
+
+        <section class="network-section">
+          <div class="section-heading network-heading">
+            <div>
+              <h2>已知网络</h2>
+              <p>凭据只保存在设备上，管理 API 不会返回密码。</p>
+            </div>
           </div>
-          <button id="refresh-btn" class="btn primary">扫描</button>
-        </div>
-        <div id="wifi-list" class="wifi-list">
-          <div class="empty">点击“扫描”读取附近 Wi‑Fi。</div>
-        </div>
+          <div id="known-list" class="network-list">
+            <div class="empty">尚未配置网络。设备 AP 会继续运行。</div>
+          </div>
+        </section>
+
+        <section class="network-section">
+          <div class="section-heading network-heading">
+            <div>
+              <h2>附近网络</h2>
+              <p>新密码只有在实际连接成功后才会保存。</p>
+            </div>
+            <button id="refresh-btn" class="btn primary">扫描</button>
+          </div>
+          <div id="wifi-list" class="network-list">
+            <div class="empty">正在读取扫描缓存…</div>
+          </div>
+        </section>
       </section>
 
       <footer class="footer">
@@ -79,6 +95,7 @@
       <form id="connect-form" class="modal-card">
         <button type="button" id="modal-close" class="modal-close" aria-label="关闭">×</button>
         <h2 id="modal-title">连接 Wi‑Fi</h2>
+        <p id="modal-description" class="muted"></p>
         <label for="password-input">密码</label>
         <input id="password-input" type="password" autocomplete="new-password">
         <div id="connection-status" class="connection-status"></div>

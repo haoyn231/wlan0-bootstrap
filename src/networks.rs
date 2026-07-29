@@ -6,11 +6,20 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct KnownNetwork {
     pub ssid: String,
     pub security: String,
     pub psk: String,
+    pub priority: i32,
+    pub last_connected_at: u64,
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct KnownNetworkSummary {
+    pub ssid: String,
+    pub security: String,
     pub priority: i32,
     pub last_connected_at: u64,
     pub disabled: bool,
@@ -113,6 +122,67 @@ impl KnownNetworks {
             last_connected_at: now,
             disabled: false,
         });
+    }
+
+    pub fn summaries(&self) -> Vec<KnownNetworkSummary> {
+        let mut networks = self
+            .networks
+            .iter()
+            .map(|network| KnownNetworkSummary {
+                ssid: network.ssid.clone(),
+                security: network.security.clone(),
+                priority: network.priority,
+                last_connected_at: network.last_connected_at,
+                disabled: network.disabled,
+            })
+            .collect::<Vec<_>>();
+        networks.sort_by(|left, right| {
+            left.disabled
+                .cmp(&right.disabled)
+                .then_with(|| right.priority.cmp(&left.priority))
+                .then_with(|| right.last_connected_at.cmp(&left.last_connected_at))
+                .then_with(|| left.ssid.cmp(&right.ssid))
+        });
+        networks
+    }
+
+    pub fn get(&self, ssid: &str) -> Option<&KnownNetwork> {
+        self.networks.iter().find(|network| network.ssid == ssid)
+    }
+
+    pub fn set_enabled(&mut self, ssid: &str, enabled: bool) -> bool {
+        let Some(network) = self
+            .networks
+            .iter_mut()
+            .find(|network| network.ssid == ssid)
+        else {
+            return false;
+        };
+        network.disabled = !enabled;
+        true
+    }
+
+    pub fn forget(&mut self, ssid: &str) -> Option<KnownNetwork> {
+        let index = self
+            .networks
+            .iter()
+            .position(|network| network.ssid == ssid)?;
+        Some(self.networks.remove(index))
+    }
+
+    pub fn has_enabled(&self) -> bool {
+        self.networks.iter().any(|network| !network.disabled)
+    }
+
+    pub fn preferred_enabled(&self) -> Option<&KnownNetwork> {
+        self.networks
+            .iter()
+            .filter(|network| !network.disabled)
+            .max_by(|left, right| {
+                left.priority
+                    .cmp(&right.priority)
+                    .then_with(|| left.last_connected_at.cmp(&right.last_connected_at))
+            })
     }
 }
 
@@ -222,5 +292,37 @@ mod tests {
         assert_eq!(known.networks[0].psk, "new");
         assert_eq!(known.networks[0].security, "wpa-psk");
         assert!(!known.networks[0].disabled);
+    }
+
+    #[test]
+    fn summaries_never_include_credentials() {
+        let mut known = KnownNetworks::default();
+        known.upsert_success(&ConnectionRequest {
+            ssid: "Home".to_string(),
+            password: "secret-password".to_string(),
+        });
+
+        let json = serde_json::to_string(&known.summaries()).expect("summary should serialize");
+
+        assert!(json.contains("Home"));
+        assert!(!json.contains("secret-password"));
+        assert!(!json.contains("\"psk\""));
+    }
+
+    #[test]
+    fn enable_and_forget_manage_network_by_ssid() {
+        let mut known = KnownNetworks::default();
+        known.upsert_success(&ConnectionRequest {
+            ssid: "Home".to_string(),
+            password: "password".to_string(),
+        });
+
+        assert!(known.set_enabled("Home", false));
+        assert!(!known.has_enabled());
+        assert_eq!(
+            known.forget("Home").map(|network| network.ssid),
+            Some("Home".to_string())
+        );
+        assert!(known.networks.is_empty());
     }
 }

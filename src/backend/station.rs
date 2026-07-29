@@ -17,17 +17,11 @@ impl WpaCtrlBackend {
         self.connect_station(&request).await
     }
 
-    pub async fn connect_request(&self, request: &ConnectionRequest) -> Result<ConnectedInfo> {
-        self.status
-            .set_state(WifiState::ConnectingKnown, Some(request.ssid.clone()), None)
-            .await?;
-        self.connect_station(request).await
-    }
-
     pub async fn stop_station(&self) -> Result<()> {
         // 停用 STA 只断开本程序配置的关联并清理地址；wpa_supplicant 进程仍由 daemon 持有，
         // 后续 lease 或持久 desired state 再次启用时无需重做进程归属接管。
         let _ = self.send_cmd("DISCONNECT").await;
+        let _ = self.send_cmd("REMOVE_NETWORK all").await;
         if self.current_ap_interface().await.as_deref() != Some(self.config.interface.name.as_str())
         {
             self.flush_interface_ipv4().await?;
@@ -47,6 +41,11 @@ impl WpaCtrlBackend {
         // 连接动作全部通过 wpa_supplicant 控制接口完成。
         // request.password 可能是明文密码，也可能是历史数据中的 64 位 raw PSK。
         tracing::info!("creating wpa_supplicant network: ssid={}", request.ssid);
+        // actor 每次只允许一个目标网络。先清理上次成功或失败留下的运行期 network，
+        // 确保禁用、忘记和手动切换后 wpa_supplicant 不会自行回连旧 SSID。
+        let _ = self.send_cmd("DISCONNECT").await;
+        let _ = self.send_cmd("REMOVE_NETWORK all").await;
+        self.flush_interface_ipv4().await?;
         let net_id = self.add_network().await?;
         tracing::info!(
             "configuring wpa_supplicant network: ssid={} net_id={}",
@@ -73,8 +72,8 @@ impl WpaCtrlBackend {
         let connected = match self.wait_for_connection(request, net_id).await {
             Ok(connected) => connected,
             Err(err) => {
-                // 关联超时、密码错误或 DHCP 失败后必须释放 STA network。
-                // 否则回到 Soft AP 时 wpa_supplicant 仍可能占着接口，hostapd 会启动失败。
+                // 关联超时、密码错误或 DHCP 失败后必须释放本次 STA network，
+                // 避免失败条目继续影响后续已知网络尝试；常驻设备 AP 不参与此清理。
                 let _ = self.send_cmd("DISCONNECT").await;
                 let _ = self.send_cmd(&format!("REMOVE_NETWORK {}", net_id)).await;
                 return Err(err);
@@ -127,7 +126,10 @@ impl WpaCtrlBackend {
             .await?;
         }
 
-        self.send_cmd(&format!("ENABLE_NETWORK {}", net_id)).await?;
+        // 前面显式发送了 DISCONNECT，wpa_supplicant 会等待 RECONNECT 或
+        // SELECT_NETWORK 才重新发起关联；仅 ENABLE_NETWORK 不会解除该状态。
+        // actor 已移除其他 network，因此直接选择本次配置的 network。
+        self.send_cmd(&format!("SELECT_NETWORK {}", net_id)).await?;
         Ok(())
     }
 

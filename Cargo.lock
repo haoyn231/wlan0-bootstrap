@@ -1088,6 +1088,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "futures-util",
  "hex",
  "libc",
  "mdns-sd",

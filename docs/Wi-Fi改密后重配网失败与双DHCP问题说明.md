@@ -1,5 +1,7 @@
 # Wi-Fi 改密后重配网失败与双 DHCP 问题说明
 
+> 本文的 AP 退出和失败回退描述属于旧实现的现场记录。当前实现保持设备 AP 常驻，修改密码只在新凭据实际连接成功后提交；日常恢复不得再通过删除整个 `networks.toml` 完成。
+
 ## 背景
 
 设备原本可以通过 `wlan0-bootstrap` 正常连接上游 Wi-Fi。现场修改路由器 Wi-Fi 密码后，设备使用旧密码自动重连失败，并按设计回退到 Soft AP 配网模式。
@@ -8,7 +10,7 @@
 
 - 通过 Soft AP 输入新密码后，AP 会退出。
 - 设备没有稳定表现为一次干净的 STA 连接。
-- 删除 `/userdata/wlan0-bootstrap/networks.toml` 后重新配网可以连上。
+- 旧现场曾通过删除 `/userdata/wlan0-bootstrap/networks.toml` 绕过旧密码自动重连路径。
 - 连上后同一个 `wlan0` 同时出现两个同网段 IPv4 地址，并且两个 IP 都对应同一个 MAC。
 
 ## 现场现象
@@ -92,7 +94,7 @@ Wi-Fi 密码改变后，设备使用旧密码连接失败并回退 Soft AP 是�
 5. 旧实现 DHCP 前没有强制清理 `wlan0` 上的历史 IPv4。
 6. 旧实现读取 IP 时只取第一条 `inet`，没有识别多 IPv4 异常。
 
-因此，删除 `networks.toml` 后能重新配网，只是绕开了旧密码自动重连路径；它不能从根本上解决双 DHCP 或双 IP 问题。
+因此，旧现场删除 `networks.toml` 后能重新配网，只是绕开了旧密码自动重连路径；它不能从根本上解决双 DHCP 或双 IP 问题。当前运维应在常驻管理页中修改密码、禁用或忘记单个网络。
 
 ## 现场验证命令
 
@@ -120,10 +122,10 @@ ps -ef | grep -E 'wlan0-bootstrap|wpa_supplicant|udhcpc|dhcpcd|NetworkManager|co
 cat /run/wlan0-bootstrap/status.json
 ```
 
-检查保存的已知网络：
+检查脱敏后的已知网络：
 
 ```sh
-cat /userdata/wlan0-bootstrap/networks.toml
+curl -fsS http://192.168.4.1/api/v2/network/known
 ```
 
 检查 `dhcpcd` 是否排除 `wlan0`：

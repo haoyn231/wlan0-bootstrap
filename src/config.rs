@@ -230,7 +230,7 @@ impl Default for NetworkPolicyConfig {
     fn default() -> Self {
         Self {
             sta_enabled: true,
-            business_ap_enabled: false,
+            business_ap_enabled: true,
             provision_on_sta_failure: true,
             allow_provisioning_tdm_fallback: true,
             lease_max_ttl_seconds: 3600,
@@ -522,11 +522,6 @@ impl AppConfig {
         if self.ap.password.len() < 8 {
             return Err(anyhow!("ap.password must contain at least 8 characters"));
         }
-        if self.business_ap.password.len() < 8 {
-            return Err(anyhow!(
-                "business_ap.password must contain at least 8 characters"
-            ));
-        }
         if self.network_policy.lease_max_ttl_seconds == 0
             || self.network_policy.observer_interval_seconds == 0
         {
@@ -537,7 +532,6 @@ impl AppConfig {
         if self.timeouts.scan_seconds == 0
             || self.timeouts.connect_seconds == 0
             || self.timeouts.dhcp_seconds == 0
-            || self.timeouts.provisioning_idle_seconds == 0
         {
             return Err(anyhow!("timeouts must be greater than zero"));
         }
@@ -611,7 +605,7 @@ mod tests {
 
         assert_eq!(config.interface.ap_name, "wlan0_ap");
         assert!(config.network_policy.sta_enabled);
-        assert!(!config.network_policy.business_ap_enabled);
+        assert!(config.network_policy.business_ap_enabled);
     }
 
     #[test]
@@ -664,5 +658,17 @@ mod tests {
         assert_eq!(service.path, "/ui/");
         assert!(matches!(service.health.kind, HealthCheckKind::Http));
         assert_eq!(service.health.path, "/ui/");
+    }
+
+    #[test]
+    fn deprecated_ap_session_fields_do_not_reject_config() {
+        let mut config = valid_config();
+        config.business_ap.password = "x".to_string();
+        config.timeouts.provisioning_idle_seconds = 0;
+        config.network_policy.provision_on_sta_failure = true;
+        config.network_policy.allow_provisioning_tdm_fallback = true;
+        config.provisioning.retain_ap_after_connected_seconds = 999;
+
+        assert!(config.validate().is_ok());
     }
 }

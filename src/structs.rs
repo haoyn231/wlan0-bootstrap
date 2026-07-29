@@ -17,4 +17,16 @@ pub struct ConnectionRequest {
 pub struct ConnectAccepted {
     pub status: &'static str,
     pub message: &'static str,
+    pub attempt_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct KnownNetworkRequest {
+    pub ssid: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct KnownNetworkEnabledRequest {
+    pub ssid: String,
+    pub enabled: bool,
 }

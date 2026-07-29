@@ -37,22 +37,38 @@ impl WpaCtrlBackend {
         Ok(())
     }
 
-    pub(super) async fn restart_station_daemon(&self) -> Result<()> {
-        tracing::info!(
-            "restarting wpa_supplicant for clean STA retry: interface={}",
-            self.config.interface.name
-        );
+    pub(super) async fn suspend_station_daemon(&self) -> Result<()> {
         *self
             .cmd_ctrl
             .lock()
             .map_err(|_| anyhow!("wpa controller lock poisoned"))? = None;
-
         if let Some(mut child) = self.wpa_supplicant.lock().await.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+        self.remove_existing_wpa_socket().await;
+        Ok(())
+    }
 
-        let _ = self.flush_interface_ipv4().await;
+    pub(super) async fn ensure_station_daemon_running(&self) -> Result<()> {
+        let stale_child = {
+            let mut guard = self.wpa_supplicant.lock().await;
+            let running = guard
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+            if running {
+                return Ok(());
+            }
+            guard.take()
+        };
+        if let Some(mut child) = stale_child {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        *self
+            .cmd_ctrl
+            .lock()
+            .map_err(|_| anyhow!("wpa controller lock poisoned"))? = None;
         self.remove_existing_wpa_socket().await;
         self.ensure_station_daemon().await
     }

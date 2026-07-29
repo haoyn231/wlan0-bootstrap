@@ -8,7 +8,7 @@
 - [`DEVICE_TEST_FLOW.md`](DEVICE_TEST_FLOW.md)：RK3576 构建、ADB 部署、STA 配网和重启回归。
 - [`USERDATA_PERSISTENCE.md`](USERDATA_PERSISTENCE.md)：`/userdata` 目录、旧数据迁移、烧录与 OTA 边界。
 - [`替换设备编号.md`](替换设备编号.md)：量产或调试时写入 `device_id`。
-- [`RK3576_V2_DEVICE_TEST_REPORT.md`](RK3576_V2_DEVICE_TEST_REPORT.md)：v2 架构的实机验证记录。
+- [`RK3576_V2_DEVICE_TEST_REPORT.md`](RK3576_V2_DEVICE_TEST_REPORT.md)：常驻设备 AP 改造前的历史 v2 实机记录。
 
 ## 硬件与故障
 

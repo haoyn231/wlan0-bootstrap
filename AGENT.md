@@ -50,16 +50,17 @@
 
 本项目不是完整 NetworkManager 替代品，而是面向当前 Buildroot AIoT 设备的常驻服务入口和轻量 Wi-Fi 控制守护进程。
 
-这个仓库是当前设备的特化实现。设计之初按单接口流程推进，但现场测试确认目标设备支持 `wlan0_ap + wlan0` AP/STA 并发，因此当前实现和文档都应以“优先 AP+STA 并发，失败后回退到单接口流程”为准。
+这个仓库是当前设备的特化实现。现场测试确认目标设备支持 `wlan0_ap + wlan0` AP/STA 并发，当前实现以常驻设备 AP 的可用性为最高优先级。
 
 必须坚持以下边界：
 
 - 只管理一个 Wi-Fi 接口，默认是 `wlan0`。
-- 优先使用 `wlan0_ap + wlan0` 做 AP+STA 并发；虚拟 AP 创建、hostapd 启动或并发连接失败时回退到 `wlan0` 单接口流程。
+- 优先使用 `wlan0_ap + wlan0` 做 AP+STA 并发；虚拟 AP 不可用时由 `wlan0` 固定承载 AP，并将 STA 标记为并发不可用。
+- 禁止通过关闭 AP 的单接口时分方式尝试 STA；设备 AP 只在 daemon 退出时停止。
 - 不设计双网卡、多网卡或多后端抽象。
 - Web、服务健康检查和访问入口不依赖 `wlan0` 或 STA 联网；Wi-Fi backend 失败只能令网络功能降级。
-- AP、STA 和配网变更必须经过单一网络 actor；业务 AP 与配网 AP 共用资源并互斥恢复。
-- 默认开机后尝试连接已知网络；连接失败时按策略进入 Soft AP 配网。
+- AP、STA 和已知网络变更必须经过单一网络 actor；STA 失败不能改变 AP 生命周期。
+- 默认开机后先启动设备 AP，再尝试连接已知网络；没有已知网络是正常空状态。
 - Web UI 长期提供“服务入口”和“网络管理”，但未鉴权 Web API 不暴露 AP/STA 运维开关。
 - `/userdata/wlan0-bootstrap/access.json`、`access.txt` 和 `-i` 表示持续更新的 v2 访问快照。
 - 状态播报由本程序发布状态事件，音频、屏幕、LED 等提示由外部程序订阅并执行。
@@ -73,8 +74,8 @@
 
 - 支持 `/userdata/wlan0-bootstrap/config.toml` 和 `--config`；Buildroot init 会从只读默认模板首次初始化，daemon 自身在配置缺失时直接失败。
 - Web、接口观察、健康检查和控制 socket 先启动，Wi-Fi backend 随后异步初始化。
-- 使用单一 actor 串行管理业务 AP、STA、配网和 STA lease。
-- 支持 AP-only、STA-only、AP+STA 和全关闭，并持久化 desired state。
+- 使用单一 actor 串行管理常驻设备 AP、STA、已知网络和 STA lease。
+- 支持常驻 AP 与可失败、可重试的 STA；不支持运行时关闭 AP 或全关闭。
 - 已知网络列表由程序维护，默认保存到 `/userdata/wlan0-bootstrap/networks.toml`。
 - 业务服务候选与健康状态持续保存到 `/userdata/wlan0-bootstrap/access.json` 和 `/userdata/wlan0-bootstrap/access.txt`。
 - 不再执行全局 `killall -9`，默认检测到已有 `wpa_supplicant` 控制 socket 会报 `InterfaceBusy`。
@@ -94,8 +95,8 @@
 
 优先级从高到低：
 
-1. 在真实 Buildroot 设备上验证 AP-only、STA-only、AP+STA、全关闭和业务 AP 保护。
-2. 验证配网 AP 并发路径、单接口时分回退以及结束后的业务 AP 恢复。
+1. 在真实 Buildroot 设备上验证设备 AP 从启动到退出持续存在，以及 AP+STA 并发。
+2. 验证错误密码、DHCP 失败、掉线、上游断电和虚拟 AP 不可用时 AP 均不消失。
 3. 验证以太网、USB RNDIS、ADB forward、mDNS、接口热插拔和服务健康切换。
 4. 加强进程归属检测，区分 stale socket、外部 `wpa_supplicant` 和本程序启动的子进程。
 5. 根据设备结果调整健康检查、扫描和重连间隔。

@@ -1,125 +1,51 @@
 # wlan0 bootstrap
 
-`wlan0-bootstrap` 是面向 RK3576 Buildroot 设备的常驻访问入口和轻量 Wi‑Fi 控制守护进程。它不是 NetworkManager 替代品：程序只接管配置声明的单个 Wi‑Fi 接口，但会只读观察以太网和 USB 网络地址，为业务服务生成持续更新的访问入口。
+`wlan0-bootstrap` 是面向 RK3576 Buildroot 设备的常驻访问入口和轻量 Wi‑Fi 控制守护进程。它只管理配置声明的 Wi‑Fi 接口，同时只读观察以太网和 USB 地址，为业务服务持续生成访问入口。
 
 ## 运行边界
 
-- Web 管理页、状态发布、服务健康检查和访问入口不依赖 `wlan0` 或 STA 联网。
-- Wi‑Fi 接口、驱动、系统命令或 owner 冲突只令网络功能降级，daemon 不因此退出。
-- AP、STA 和配网由单一命令 actor 串行变更，未鉴权 Web API 不提供 AP/STA 运维开关。
-- 业务 AP 和配网 AP 共用一套 `hostapd`/`dnsmasq` 资源，互斥切换；配网结束后按 desired state 恢复业务 AP。
-- 有线和 USB 地址只观察，不修改 DHCP、路由或接口状态。
+- `[ap]` 是唯一设备 AP，SSID 为 `wlan0-bootstrap[-设备编号]`，默认地址为 `192.168.4.1`。
+- 后端就绪后先启动设备 AP，再加载和连接已知 STA 网络。设备 AP 只在 daemon 退出时停止。
+- STA 扫描、连接、掉线、密码错误和 DHCP 失败不得停止 `hostapd`、`dnsmasq` 或移除 AP 地址。
+- 优先使用 `wlan0_ap + wlan0` 并发。虚拟 AP 不可用时，`wlan0` 固定承载 AP，STA 报告并发不可用；不执行关闭 AP 的单接口时分回退。
+- 没有 `networks.toml` 或没有已启用网络是正常空状态，不是全局错误。
+- Web、状态发布、服务健康检查和访问入口不依赖 STA 联网。Wi‑Fi 后端失败只令网络功能降级，daemon 仍常驻。
+- 有线和 USB 地址只观察，不修改其 DHCP、路由或接口状态。
 
 目标系统需要：
 
-- `wpa_supplicant`
-- `hostapd`
-- `dnsmasq` 
-- `ip`
-- `iw`
-- `udhcpc`
+```text
+wpa_supplicant
+hostapd
+dnsmasq
+ip
+iw
+udhcpc
+```
 
 ## 启动顺序
 
-1. 加载配置、`networks.toml` 和 `desired-state.json`。
-2. 启动 v2 状态文件与事件流。
-3. 启动 Web 管理页、接口/健康观察器和本地控制 socket。
-4. 异步初始化 Wi‑Fi backend，并按持久 desired state 协调业务 AP 和 STA。
-5. 默认先连接已知 Wi‑Fi；失败时按策略进入配网 AP。
+1. 加载配置和兼容 desired state。
+2. 启动 schema v2 状态文件、事件发布、Web、接口观察和控制 socket。
+3. 异步准备 Wi‑Fi backend。
+4. 启动常驻设备 AP。
+5. 加载已知网络；列表为空时进入中性的未配置状态，否则尝试 STA。
 
-Buildroot init 不等待 `/sys/class/net/wlan0`。默认配置位于：
+STA 自动连接失败后按 `15、30、60、120、240、300` 秒退避，之后保持 300 秒上限。连接成功、手动连接或已知网络配置变更会重置退避。
+
+## 持久文件
+
+默认运行时配置：
 
 ```text
 /userdata/wlan0-bootstrap/config.toml
 ```
 
-`/userdata` 是独立持久化分区。固件只把只读默认模板安装到：
+固件只安装只读默认模板：
 
 ```text
 /usr/share/wlan0-bootstrap/defaults/config.toml
 ```
-
-init 启动前先确认 `/userdata` 已挂载；运行时配置不存在时才从默认模板复制，
-已有配置不会因 OTA 或开发烧录被覆盖。不要通过 rootfs overlay 直接向
-`/userdata` 写入文件，否则挂载后这些文件会被真实分区遮住。
-迁移、烧录和 OTA 行为详见 [`docs/USERDATA_PERSISTENCE.md`](docs/USERDATA_PERSISTENCE.md)。
-
-## 配置
-
-现有配置保持可读。新增主要配置段：
-
-```toml
-[business_ap]
-ssid = "wlan0-business"
-password = "12345678"
-gateway_cidr = "192.168.5.1/24"
-dhcp_range = "192.168.5.100,192.168.5.200,12h"
-hw_mode = "g"
-channel = 6
-wpa = 2
-wpa_key_mgmt = "WPA-PSK"
-wpa_pairwise = "CCMP"
-rsn_pairwise = "CCMP"
-
-[network_policy]
-sta_enabled = true
-business_ap_enabled = false
-provision_on_sta_failure = true
-allow_provisioning_tdm_fallback = true
-lease_max_ttl_seconds = 3600
-observer_interval_seconds = 5
-interface_priority = ["business_ap", "provisioning_ap", "ethernet", "usb", "station"]
-
-[control]
-group = "root"
-```
-
-每个 `[[services]]` 支持 TCP 或 HTTP 健康检查，以及显式 ADB host forward 端口：
-
-```toml
-[[services]]
-id = "camera"
-name = "相机服务"
-port = 1080
-path = "/"
-primary = true
-adb_forward_port = 11080
-
-[services.health]
-kind = "http"
-path = "/health"
-method = "GET"
-success_status_min = 200
-success_status_max = 399
-interval_seconds = 10
-timeout_ms = 2000
-```
-
-未提供 `[business_ap]`、`[network_policy]`、`[control]` 或 `[services.health]` 时使用 serde 默认值；默认行为仍是持久启用 STA、关闭业务 AP、连接失败进入配网。
-
-默认配置还声明了 OTA 客户端管理界面：
-
-```toml
-[[services]]
-id = "device-ota"
-name = "OTA 管理界面"
-port = 18081
-path = "/ui/"
-
-[services.health]
-kind = "http"
-path = "/ui/"
-method = "GET"
-success_status_min = 200
-success_status_max = 399
-interval_seconds = 10
-timeout_ms = 2000
-```
-
-当 `usb0` 地址为 `192.168.100.1` 且健康检查通过时，服务入口为
-`http://192.168.100.1:18081/ui/`。
-
-## v2 状态与访问入口
 
 运行时文件：
 
@@ -138,29 +64,78 @@ timeout_ms = 2000
 /userdata/wlan0-bootstrap/access.txt
 ```
 
-`status.json` 和事件流直接发布 schema v2，顶层维度为：
+`networks.toml` 保持现有 TOML 格式，通过原子替换写入并强制权限 `0600`。密码字符串和 64 位 raw PSK 均保持兼容。Web API 只返回脱敏后的已知网络元数据，不返回 `psk` 或密码。
+
+迁移、烧录和 OTA 边界见 [`docs/USERDATA_PERSISTENCE.md`](docs/USERDATA_PERSISTENCE.md)。
+
+## 配置
+
+设备 AP 使用 `[ap]`：
+
+```toml
+[ap]
+ssid_prefix = "wlan0-bootstrap"
+password = "12345678"
+gateway_cidr = "192.168.4.1/24"
+bind_addr = "192.168.4.1:80"
+dhcp_range = "192.168.4.100,192.168.4.200,12h"
+hw_mode = "g"
+channel = 6
+wpa = 2
+wpa_key_mgmt = "WPA-PSK"
+wpa_pairwise = "CCMP"
+rsn_pairwise = "CCMP"
+```
+
+下列旧字段仍允许解析，但不再影响 AP 生命周期或 STA 回退行为：
+
+- `[business_ap]`
+- `network_policy.business_ap_enabled`
+- `network_policy.provision_on_sta_failure`
+- `network_policy.allow_provisioning_tdm_fallback`
+- `provisioning.concurrent_ap_sta_enabled`
+- `provisioning.retain_ap_after_connected_seconds`
+- 旧 desired state 中的 `business_ap_enabled`
+
+旧 desired state 的 AP 开关会自动规范为 `true`。`network_policy.sta_enabled`、STA lease、接口观察间隔和服务优先级仍有效。
+
+## schema v2 状态
+
+状态顶层保持：
 
 ```json
 {
   "schema_version": 2,
   "network": {
     "desired": {},
-    "observed": {}
+    "observed": {
+      "backend": {},
+      "ap": {},
+      "station": {},
+      "connection_attempt": {}
+    }
   },
   "provisioning": {},
-  "access": {
-    "services": []
-  }
+  "access": { "services": [] }
 }
 ```
 
-每个服务包含 `preferred_url`、聚合健康状态和完整 `candidates`。IP 候选会在设备端做端到端 TCP/HTTP 检查；mDNS 和 ADB 候选明确标为客户端相关链路，不伪装为已完成客户端验证。
+`network.observed.connection_attempt` 表示最新一次 STA 尝试，包含：
 
-`access.json`、`access.txt` 和 `wlan0-bootstrap -i` 都表示持续更新的 v2 访问快照，不再表示“上一次 STA 成功结果”。
+- `attempt_id`
+- `ssid`
+- `source`：`startup`、`retry`、`reconnect`、`manual` 或 `known_network`
+- `state`：`queued`、`connecting`、`connected` 或 `failed`
+- 当前尝试的局部错误
+- `created_at`、`updated_at` 和 `next_retry_at`
+
+新尝试会完整替换旧尝试，避免历史错误污染新的手动请求。STA 普通失败只写入此字段；AP、后端和存储故障才进入全局错误。
+
+`provisioning`、业务 AP role 和旧 desired AP 字段仅为 schema v2 兼容保留。
 
 ## Web API
 
-旧 `/api/*` 接口不保留。当前接口：
+现有接口：
 
 - `GET /api/v2/overview`
 - `GET /api/v2/access`
@@ -169,11 +144,33 @@ timeout_ms = 2000
 - `POST /api/v2/network/connect`
 - `GET /api/v2/qr?url=...`
 
-管理页默认展示“服务入口”，并提供独立的“网络管理”标签。浏览器请求的 `Host` 与某个健康候选匹配时，该候选优先成为 `preferred_url`。
+网络管理接口：
 
-## 本地 CLI 与控制 socket
+- `GET /api/v2/network/known`
+- `POST /api/v2/network/known/connect`
+- `POST /api/v2/network/known/set-enabled`
+- `POST /api/v2/network/known/forget`
+- `GET /api/v2/events`
 
-`control.sock` 使用版本化 NDJSON，权限为 `0660`，组由 `[control].group` 指定。CLI 通过该 socket 操作：
+`POST /api/v2/network/connect` 和已知网络连接接口返回 `202 Accepted` 与 `attempt_id`。浏览器通过 SSE 接收完整状态事件；断线由 `EventSource` 自动重连，并保留低频轮询兜底。
+
+示例：
+
+```bash
+curl -H 'Content-Type: application/json' \
+  --data '{"ssid":"Home","password":"new-password"}' \
+  http://192.168.4.1/api/v2/network/connect
+
+curl http://192.168.4.1/api/v2/network/known
+
+curl -H 'Content-Type: application/json' \
+  --data '{"ssid":"Home","enabled":false}' \
+  http://192.168.4.1/api/v2/network/known/set-enabled
+```
+
+新网络或修改密码只有在关联和 DHCP 实际成功后才写入 `networks.toml`；失败时保留原凭据。禁用或忘记当前网络会断开 STA，并立即调度其他已启用网络。
+
+## 本地 CLI 与兼容命令
 
 ```bash
 wlan0-bootstrap network status
@@ -189,7 +186,7 @@ wlan0-bootstrap sta lease release LEASE_ID
 wlan0-bootstrap -i
 ```
 
-多个 STA lease 可并存，TTL 受配置上限约束；最后一个 lease 释放或过期后恢复持久 desired state。
+旧 AP `start` 命令是幂等的常驻设备 AP 启动别名。旧 AP `stop` 命令明确返回冲突：daemon 运行期间不能关闭永久设备 AP。
 
 ## 开发验证
 
@@ -198,9 +195,8 @@ cargo fmt --check
 cargo check
 cargo clippy -- -D warnings
 cargo test
-RUSTFLAGS="-C linker=rust-lld" cargo build --target=aarch64-unknown-linux-musl --release
+RUSTFLAGS="-C linker=rust-lld" \
+  cargo build --target=aarch64-unknown-linux-musl --release
 ```
 
-更多设备操作、持久化和历史问题文档见 [`docs/README.md`](docs/README.md)。
-
-真实设备网络回归见 [docs/DEVICE_TEST_FLOW.md](docs/DEVICE_TEST_FLOW.md)。本次 RK3576 v2 部署和实机结果见 [docs/RK3576_V2_DEVICE_TEST_REPORT.md](docs/RK3576_V2_DEVICE_TEST_REPORT.md)。
+真实设备回归见 [`docs/DEVICE_TEST_FLOW.md`](docs/DEVICE_TEST_FLOW.md)。

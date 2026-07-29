@@ -24,14 +24,21 @@ struct ApSettings {
 impl WpaCtrlBackend {
     async fn start_ap(&self, settings: &ApSettings) -> Result<()> {
         let preferred_iface = self.provisioning_ap_interface();
-        if self.config.provisioning.concurrent_ap_sta_enabled
-            && preferred_iface != self.config.interface.name
-        {
+        if preferred_iface != self.config.interface.name {
             match self.start_ap_on_interface(settings, &preferred_iface).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if let Err(err) = self.ensure_station_daemon_running().await {
+                        // AP 已经成功运行，STA daemon 恢复失败只能降级 STA，不能反向拆除 AP。
+                        tracing::warn!(
+                            "permanent device AP is running but STA daemon is unavailable: {}",
+                            err
+                        );
+                    }
+                    return Ok(());
+                }
                 Err(err) => {
                     tracing::warn!(
-                        "failed to start provisioning AP on {}; falling back to {}: {}",
+                        "failed to start permanent device AP on {}; keeping AP availability by falling back to {}: {}",
                         preferred_iface,
                         self.config.interface.name,
                         err
@@ -41,6 +48,10 @@ impl WpaCtrlBackend {
             }
         }
 
+        // 虚拟 AP 不可用时，产品要求仍以 AP 可用性为最高优先级。
+        // 因此停止 wlan0 上的 STA 进程后固定承载 AP；后续 actor 会把 STA 标记为并发不支持，
+        // 不会再通过关闭 AP 的时分方式尝试联网。
+        self.suspend_station_daemon().await?;
         self.start_ap_on_interface(settings, &self.config.interface.name)
             .await
     }
@@ -73,7 +84,7 @@ impl WpaCtrlBackend {
         }
         tracing::info!("assigned AP address {} to {}", settings.gateway_cidr, iface);
 
-        // 这里的 wpa_passphrase 是 hostapd 配置项，表示 Soft AP 的接入密码；
+        // 这里的 wpa_passphrase 是 hostapd 配置项，表示设备 AP 的接入密码；
         // 它不是 wpa_passphrase 命令，也不参与 STA 已知网络密码的持久化。
         let hostapd_conf = format!(
             "interface={}\nssid={}\nwpa={}\nwpa_passphrase={}\nhw_mode={}\nchannel={}\nwpa_key_mgmt={}\nwpa_pairwise={}\nrsn_pairwise={}\n",
@@ -150,25 +161,7 @@ impl WpaCtrlBackend {
         Ok(())
     }
 
-    pub async fn start_business_ap(&self) -> Result<()> {
-        let ap = &self.config.business_ap;
-        let settings = ApSettings {
-            role: ApRole::Business,
-            ssid: ap.ssid.clone(),
-            password: ap.password.clone(),
-            gateway_cidr: ap.gateway_cidr.clone(),
-            dhcp_range: ap.dhcp_range.clone(),
-            hw_mode: ap.hw_mode.clone(),
-            channel: ap.channel,
-            wpa: ap.wpa,
-            wpa_key_mgmt: ap.wpa_key_mgmt.clone(),
-            wpa_pairwise: ap.wpa_pairwise.clone(),
-            rsn_pairwise: ap.rsn_pairwise.clone(),
-        };
-        self.start_ap(&settings).await
-    }
-
-    pub async fn start_provisioning_ap_services(&self) -> Result<()> {
+    pub async fn start_device_ap(&self) -> Result<()> {
         let ap = &self.config.ap;
         let settings = ApSettings {
             role: ApRole::Provisioning,
@@ -187,15 +180,11 @@ impl WpaCtrlBackend {
     }
 
     pub(super) fn provisioning_ap_interface(&self) -> String {
-        if self.config.provisioning.concurrent_ap_sta_enabled {
-            self.config.interface.ap_name.clone()
-        } else {
-            self.config.interface.name.clone()
-        }
+        self.config.interface.ap_name.clone()
     }
 
     pub async fn provisioning_ap_ssid(&self) -> Result<String> {
-        // Soft AP 名称和 mDNS hostname 复用配置里的 device_id 后缀。
+        // 设备 AP 名称和 mDNS hostname 复用配置里的 device_id 后缀。
         // 量产首次启动时该字段可为空，现场写入编号并重启后再追加到名称上。
         Ok(crate::discovery::format_ap_ssid(
             &self.config.ap.ssid_prefix,
@@ -206,7 +195,6 @@ impl WpaCtrlBackend {
     pub async fn provisioning_ap_retained(&self) -> bool {
         let guard = self.current_ap_interface.lock().await;
         guard.as_deref() == Some(self.config.interface.ap_name.as_str())
-            && self.config.provisioning.concurrent_ap_sta_enabled
     }
 
     pub async fn current_ap_interface(&self) -> Option<String> {
@@ -215,6 +203,10 @@ impl WpaCtrlBackend {
 
     pub async fn stop_active_ap(&self) -> Result<()> {
         self.stop_ap().await
+    }
+
+    pub async fn ap_is_running(&self) -> bool {
+        child_is_running(&self.hostapd).await && child_is_running(&self.dnsmasq).await
     }
 
     async fn ensure_ap_interface(&self, iface: &str) -> Result<()> {
@@ -227,7 +219,7 @@ impl WpaCtrlBackend {
         }
 
         tracing::info!(
-            "creating provisioning AP interface: phy_interface={} ap_interface={}",
+            "creating permanent device AP interface: phy_interface={} ap_interface={}",
             self.config.interface.name,
             iface
         );
@@ -298,7 +290,7 @@ impl WpaCtrlBackend {
     }
 
     pub(super) async fn flush_interface_ipv4(&self) -> Result<()> {
-        // 回退到 wlan0 承载 Soft AP 前清理 STA 阶段遗留的 IPv4 地址。
+        // wlan0 固定承载设备 AP 前清理 STA 阶段遗留的 IPv4 地址。
         // 如果使用 wlan0_ap 并发路径，只会清理 AP 虚拟接口自己的地址。
         self.flush_interface_ipv4_for(&self.config.interface.name)
             .await
@@ -412,11 +404,11 @@ impl WpaCtrlBackend {
             .clone()
             .unwrap_or_else(|| self.config.ap.gateway_cidr.clone());
         if let Some(mut child) = self.dnsmasq.lock().await.take() {
-            tracing::info!("stopping dnsmasq for provisioning AP");
+            tracing::info!("stopping dnsmasq for permanent device AP");
             let _ = child.kill().await;
         }
         if let Some(mut child) = self.hostapd.lock().await.take() {
-            tracing::info!("stopping hostapd for provisioning AP");
+            tracing::info!("stopping hostapd for permanent device AP");
             let _ = child.kill().await;
         }
 
@@ -464,7 +456,7 @@ impl WpaCtrlBackend {
             return Ok(());
         }
 
-        tracing::info!("deleting provisioning AP interface {}", iface);
+        tracing::info!("deleting permanent device AP interface {}", iface);
         let output = Command::new(&self.config.commands.iw)
             .arg("dev")
             .arg(iface)
@@ -493,6 +485,14 @@ async fn interface_exists(iface: &str) -> bool {
     fs::metadata(Path::new("/sys/class/net").join(iface))
         .await
         .is_ok()
+}
+
+async fn child_is_running(child_slot: &tokio::sync::Mutex<Option<Child>>) -> bool {
+    let mut guard = child_slot.lock().await;
+    let Some(child) = guard.as_mut() else {
+        return false;
+    };
+    matches!(child.try_wait(), Ok(None))
 }
 
 fn format_dnsmasq_dhcp_range(iface: &str, range: &str) -> String {
